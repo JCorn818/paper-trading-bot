@@ -1,2 +1,2 @@
-# paper-trading-bot
-Paper-trading research and backtesting project
+# Paper-Trading-Bot
+Paper-Trading Research and Backtesting Project
