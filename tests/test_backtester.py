@@ -1,40 +1,55 @@
+from bot.paper_broker import PaperBroker
+from bot.risk import RiskManager
 from bot.strategy import generate_signal
 from backtesting.backtester import Backtester
 
 
 def test_backtester_generates_signals():
-    backtester = Backtester(generate_signal)
+    broker = PaperBroker(starting_cash=1000)
+    risk = RiskManager(max_trade_value=500)
+    backtester = Backtester(generate_signal, risk, broker)
 
     prices = [90, 100, 110]
 
-    signals = backtester.run(prices, 100)
+    signals = backtester.run("AAPL", prices, 100, 1)
 
     assert signals == ["SELL", "HOLD", "BUY"]
 
 
-def test_backtester_with_all_buy_signals():
-    backtester = Backtester(generate_signal)
+def test_backtester_executes_buy():
+    broker = PaperBroker(starting_cash=1000)
+    risk = RiskManager(max_trade_value=500)
+    backtester = Backtester(generate_signal, risk, broker)
 
-    prices = [110, 120, 130]
+    prices = [110]
 
-    signals = backtester.run(prices, 100)
+    backtester.run("AAPL", prices, 100, 2)
 
-    assert signals == ["BUY", "BUY", "BUY"]
-
-
-def test_backtester_with_all_sell_signals():
-    backtester = Backtester(generate_signal)
-
-    prices = [70, 80, 90]
-
-    signals = backtester.run(prices, 100)
-
-    assert signals == ["SELL", "SELL", "SELL"]
+    assert broker.positions["AAPL"] == 2
+    assert broker.cash == 780
 
 
-def test_backtester_with_empty_prices():
-    backtester = Backtester(generate_signal)
+def test_backtester_rejects_buy_over_risk_limit():
+    broker = PaperBroker(starting_cash=1000)
+    risk = RiskManager(max_trade_value=100)
+    backtester = Backtester(generate_signal, risk, broker)
 
-    signals = backtester.run([], 100)
+    prices = [110]
 
-    assert signals == []
+    backtester.run("AAPL", prices, 100, 2)
+
+    assert broker.positions == {}
+    assert broker.cash == 1000
+
+
+def test_backtester_does_not_oversell():
+    broker = PaperBroker(starting_cash=1000)
+    risk = RiskManager(max_trade_value=500)
+    backtester = Backtester(generate_signal, risk, broker)
+
+    prices = [90]
+
+    backtester.run("AAPL", prices, 100, 1)
+
+    assert broker.positions == {}
+    assert broker.cash == 1000
