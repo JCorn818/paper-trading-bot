@@ -11,9 +11,13 @@ def test_backtester_generates_signals():
 
     prices = [90, 100, 110]
 
-    signals = backtester.run("AAPL", prices, 100, 1)
+    signals, result = backtester.run("AAPL", prices, 100, 1)
 
     assert signals == ["SELL", "HOLD", "BUY"]
+    assert result.starting_cash == 1000
+    assert result.ending_cash == 890
+    assert result.trades == 1
+    assert result.profit_loss == -110
 
 
 def test_backtester_executes_buy():
@@ -23,10 +27,12 @@ def test_backtester_executes_buy():
 
     prices = [110]
 
-    backtester.run("AAPL", prices, 100, 2)
+    signals, result = backtester.run("AAPL", prices, 100, 2)
 
     assert broker.positions["AAPL"] == 2
     assert broker.cash == 780
+    assert result.trades == 1
+    assert result.profit_loss == -220
 
 
 def test_backtester_rejects_buy_over_risk_limit():
@@ -36,10 +42,12 @@ def test_backtester_rejects_buy_over_risk_limit():
 
     prices = [110]
 
-    backtester.run("AAPL", prices, 100, 2)
+    signals, result = backtester.run("AAPL", prices, 100, 2)
 
     assert broker.positions == {}
     assert broker.cash == 1000
+    assert result.trades == 0
+    assert result.profit_loss == 0
 
 
 def test_backtester_does_not_oversell():
@@ -49,7 +57,9 @@ def test_backtester_does_not_oversell():
 
     prices = [90]
 
-    backtester.run("AAPL", prices, 100, 1)
+    signals, result = backtester.run("AAPL", prices, 100, 1)
 
     assert broker.positions == {}
     assert broker.cash == 1000
+    assert result.trades == 0
+    assert result.profit_loss == 0
