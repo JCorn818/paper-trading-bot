@@ -60,7 +60,12 @@ class Backtester:
             signals.append(signal)
 
             if signal == "BUY":
-                if self.risk_manager.approve_buy(shares, price):
+                trade_cost = shares * price
+
+                if (
+                    self.risk_manager.approve_buy(shares, price)
+                    and trade_cost <= self.broker.cash
+                ):
                     self.broker.buy(symbol, shares, price)
                     trades += 1
 

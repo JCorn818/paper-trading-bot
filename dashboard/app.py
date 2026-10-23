@@ -1,4 +1,3 @@
-
 from datetime import date, timedelta
 
 import pandas as pd
@@ -7,9 +6,10 @@ import streamlit as st
 from bot.historical_data import get_historical_prices
 from bot.paper_broker import PaperBroker
 from bot.risk import RiskManager
+from bot.stock_search import search_stocks
 from bot.strategy import generate_signal
 from backtesting.backtester import Backtester
-from bot.stock_search import search_stocks
+
 
 st.set_page_config(
     page_title="Paper Trading Bot",
@@ -18,7 +18,9 @@ st.set_page_config(
 )
 
 st.title("📈 Paper Trading Bot")
-st.caption("Historical-data backtests · Paper trading only · No live orders")
+st.caption(
+    "Historical-data backtests · Paper trading only · No live orders"
+)
 
 with st.sidebar:
     st.header("⚙️ Backtest Settings")
@@ -60,7 +62,6 @@ with st.sidebar:
         ),
     )
     symbol = selected_stock["symbol"]
-    symbol = selected_stock["symbol"]
 
     start_date = st.date_input(
         "Start date",
@@ -101,6 +102,7 @@ with st.sidebar:
         use_container_width=True,
     )
 
+
 if fetch_button:
     if start_date >= end_date:
         st.error("Choose a start date before the end date.")
@@ -113,6 +115,9 @@ if fetch_button:
                     end_date,
                 )
 
+            if not prices:
+                raise ValueError("No historical prices were returned.")
+
             st.session_state["historical_prices"] = {
                 "symbol": symbol,
                 "start_date": start_date,
@@ -121,8 +126,9 @@ if fetch_button:
             }
             st.session_state.pop("backtest_output", None)
 
-        except (ValueError, Exception) as exc:
+        except Exception as exc:
             st.error(f"Could not fetch historical prices: {exc}")
+
 
 historical = st.session_state.get("historical_prices")
 
@@ -130,7 +136,7 @@ if historical is None:
     st.info("Choose a stock and date range, then fetch historical prices.")
     st.stop()
 
-# Do not accidentally run one stock's data under another symbol's settings.
+# Never run one stock's historical data under another stock's selection.
 if historical["symbol"] != symbol:
     st.warning("Fetch historical prices for the newly selected stock.")
     st.stop()
@@ -148,16 +154,18 @@ price_frame = pd.DataFrame(
 )
 st.line_chart(price_frame, y_label="Price ($)")
 
-st.metric("Daily price observations", len(prices))
-st.metric("First closing price", f"${prices[0]:,.2f}")
-st.metric("Latest closing price", f"${prices[-1]:,.2f}")
+price_col1, price_col2, price_col3 = st.columns(3)
+price_col1.metric("Daily price observations", len(prices))
+price_col2.metric("First closing price", f"${prices[0]:,.2f}")
+price_col3.metric("Latest closing price", f"${prices[-1]:,.2f}")
 
 moving_average_period = 20
 
 st.info(
     f"Strategy: {moving_average_period}-trading-day rolling moving average. "
     "Each day's signal uses only earlier closing prices. "
-    "The first 20 prices build the history; signals begin on the next price."
+    f"The first {moving_average_period} prices build the history; "
+    "signals begin on the next price."
 )
 
 if st.button("Run Historical Backtest", type="primary"):
@@ -173,20 +181,17 @@ if st.button("Run Historical Backtest", type="primary"):
         )
 
         signals, result = backtester.run(
-    symbol,
-    prices,
-    moving_average=None,
-    shares=int(shares),
-    moving_average_period=moving_average_period,
-)
+            symbol,
+            prices,
+            moving_average=None,
+            shares=int(shares),
+            moving_average_period=moving_average_period,
+        )
 
         final_price = prices[-1]
         holdings = broker.positions.get(symbol, 0)
         holdings_value = holdings * final_price
         portfolio_value = broker.cash + holdings_value
-
-        # This initial version starts with no holdings.
-        # Value change reflects cash plus remaining shares at final price.
         profit_loss = portfolio_value - result.starting_cash
 
         st.session_state["backtest_output"] = {
@@ -197,6 +202,9 @@ if st.button("Run Historical Backtest", type="primary"):
             "holdings_value": holdings_value,
             "portfolio_value": portfolio_value,
             "profit_loss": profit_loss,
+            "total_return": result.total_return,
+            "max_drawdown": result.max_drawdown,
+            "equity_curve": result.equity_curve,
             "trades": result.trades,
             "signals": signals,
             "prices": prices,
@@ -205,32 +213,98 @@ if st.button("Run Historical Backtest", type="primary"):
     except Exception as exc:
         st.error(f"Backtest failed: {exc}")
 
+
 output = st.session_state.get("backtest_output")
 
 if output is not None and output["symbol"] == symbol:
     st.divider()
-    st.subheader("Backtest Results")
+    st.subheader("📊 Backtest Results")
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Starting Cash", f"${output['starting_cash']:,.2f}")
     c2.metric("Ending Cash", f"${output['ending_cash']:,.2f}")
     c3.metric("Portfolio Value", f"${output['portfolio_value']:,.2f}")
-    c4.metric("Profit / Loss", f"${output['profit_loss']:,.2f}")
+    c4.metric(
+        "Profit / Loss",
+        f"${output['profit_loss']:,.2f}",
+        delta=f"{output['profit_loss']:+,.2f}",
+    )
 
-    st.write(f"**Completed trades:** {output['trades']}")
-    st.write(f"**Shares held at the end:** {output['holdings']}")
-    st.write(f"**Ending holdings value:** ${output['holdings_value']:,.2f}")
+    st.subheader("Performance and Risk")
+
+    m1, m2 = st.columns(2)
+    m1.metric(
+        "Total Return",
+        f"{output['total_return']:.2%}",
+        help=(
+            "Percentage change in total portfolio value relative "
+            "to its starting value."
+        ),
+    )
+    m2.metric(
+        "Maximum Drawdown",
+        f"{output['max_drawdown']:.2%}",
+        help=(
+            "Largest percentage decline from a previous portfolio "
+            "value peak during the simulation."
+        ),
+    )
+
+    st.caption(
+        "Maximum drawdown is shown as a positive percentage: "
+        "a larger value means a deeper decline."
+    )
+
+    st.subheader("Portfolio Equity Curve")
+
+    equity_curve = output["equity_curve"]
+
+    if equity_curve:
+        equity_frame = pd.DataFrame(
+            {
+                "Portfolio value ($)": equity_curve,
+            },
+            index=range(1, len(equity_curve) + 1),
+        )
+        equity_frame.index.name = "Trading step"
+
+        st.line_chart(
+            equity_frame,
+            y_label="Portfolio value ($)",
+        )
+        st.caption(
+            "Each point represents the simulated portfolio's cash "
+            "plus the market value of its holdings at that step."
+        )
+    else:
+        st.info("No equity-curve data is available for this backtest.")
+
+    st.subheader("Holdings and Activity")
+    h1, h2, h3 = st.columns(3)
+    h1.metric("Completed Trades", output["trades"])
+    h2.metric("Shares Held at End", output["holdings"])
+    h3.metric(
+        "Ending Holdings Value",
+        f"${output['holdings_value']:,.2f}",
+    )
 
     st.subheader("Signal History")
-    signals_frame = pd.DataFrame({
-        "Step": range(1, len(output["signals"]) + 1),
-        "Closing price ($)": output["prices"],
-        "Signal": output["signals"],
-    })
-    st.dataframe(signals_frame, use_container_width=True, hide_index=True)
+
+    signals_frame = pd.DataFrame(
+        {
+            "Step": range(1, len(output["signals"]) + 1),
+            "Closing price ($)": output["prices"],
+            "Signal": output["signals"],
+        }
+    )
+    st.dataframe(
+        signals_frame,
+        use_container_width=True,
+        hide_index=True,
+    )
 
     st.warning(
-        "This is a simplified historical simulation. It does not include "
-        "transaction fees, slippage, taxes, or a rolling moving average. "
-        "Results do not predict future performance."
+        "This is a simplified historical simulation. It excludes "
+        "transaction fees, slippage, and taxes. Historical results "
+        "do not predict future performance."
     )
