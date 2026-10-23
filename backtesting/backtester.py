@@ -1,3 +1,4 @@
+
 from backtesting.results import BacktestResult
 
 
@@ -11,21 +12,51 @@ class Backtester:
         self,
         symbol: str,
         prices: list[float],
-        moving_average: float,
+        moving_average: float | None,
         shares: int,
+        moving_average_period: int | None = None,
     ) -> tuple[list[str], BacktestResult]:
+        if moving_average_period is not None and moving_average_period < 1:
+            raise ValueError("Moving average period must be at least 1")
+
+        if moving_average_period is None and moving_average is None:
+            raise ValueError(
+                "Provide a moving average or a moving average period"
+            )
+
         signals = []
+        equity_curve = []
+
         starting_cash = self.broker.cash
         starting_positions = self.broker.positions.copy()
-        starting_price = prices[0] if prices else 0.0
+        starting_price = prices[0] if prices else None
         trades = 0
 
-        starting_positions_value = (
-            starting_positions.get(symbol, 0) * starting_price
-        )
+        starting_positions_value = 0.0
+        if starting_price is not None:
+            starting_positions_value = (
+                starting_positions.get(symbol, 0) * starting_price
+            )
 
-        for price in prices:
-            signal = self.strategy(price, moving_average)
+        for index, price in enumerate(prices):
+            if moving_average_period is not None:
+                # Use earlier prices only, never future prices.
+                if index < moving_average_period:
+                    signals.append("HOLD")
+                    equity_curve.append(
+                        self.broker.cash
+                        + self.broker.positions.get(symbol, 0) * price
+                    )
+                    continue
+
+                previous_prices = prices[
+                    index - moving_average_period:index
+                ]
+                current_average = sum(previous_prices) / len(previous_prices)
+            else:
+                current_average = moving_average
+
+            signal = self.strategy(price, current_average)
             signals.append(signal)
 
             if signal == "BUY":
@@ -39,10 +70,19 @@ class Backtester:
                         self.broker.sell(symbol, shares, price)
                         trades += 1
 
-        ending_price = prices[-1] if prices else 0.0
-        ending_positions_value = (
-            self.broker.positions.get(symbol, 0) * ending_price
-        )
+            # Record cash plus the market value of this symbol's holdings.
+            equity_curve.append(
+                self.broker.cash
+                + self.broker.positions.get(symbol, 0) * price
+            )
+
+        ending_price = prices[-1] if prices else None
+        ending_positions_value = 0.0
+
+        if ending_price is not None:
+            ending_positions_value = (
+                self.broker.positions.get(symbol, 0) * ending_price
+            )
 
         result = BacktestResult(
             starting_cash=starting_cash,
@@ -50,6 +90,7 @@ class Backtester:
             trades=trades,
             starting_positions_value=starting_positions_value,
             ending_positions_value=ending_positions_value,
+            equity_curve=equity_curve,
         )
 
         return signals, result
