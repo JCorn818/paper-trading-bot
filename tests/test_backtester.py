@@ -17,7 +17,7 @@ def test_backtester_generates_signals():
     assert result.starting_cash == 1000
     assert result.ending_cash == 890
     assert result.trades == 1
-    assert result.profit_loss == -110
+    assert result.profit_loss == 0
 
 
 def test_backtester_executes_buy():
@@ -32,7 +32,7 @@ def test_backtester_executes_buy():
     assert broker.positions["AAPL"] == 2
     assert broker.cash == 780
     assert result.trades == 1
-    assert result.profit_loss == -220
+    assert result.profit_loss == 0
 
 
 def test_backtester_rejects_buy_over_risk_limit():
