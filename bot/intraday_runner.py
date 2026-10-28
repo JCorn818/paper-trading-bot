@@ -1,8 +1,8 @@
 
 from dataclasses import dataclass
 from datetime import datetime
+import math
 
-from bot.historical_data import get_historical_prices
 from bot.intraday_data import get_intraday_candles
 from bot.paper_simulator import PaperSimulator
 from bot.strategy import generate_signal
@@ -50,41 +50,68 @@ class IntradayRunner:
         self.latest_prices: dict[str, float] = {}
         self.results: list[CandleResult] = []
         self._last_timestamp: dict[str, datetime] = {}
+        self._prices_by_symbol: dict[str, list[float]] = {}
 
     def process_candles(self, symbol: str, candles) -> list[CandleResult]:
-        """Process candles in timestamp order, skipping duplicates."""
+        """Process new candles chronologically without duplicate trades."""
 
         cleaned_symbol = symbol.strip().upper()
+
         if not cleaned_symbol:
             raise ValueError("Stock symbol cannot be empty")
 
-        ordered_candles = sorted(candles, key=lambda candle: candle.timestamp)
+        ordered_candles = sorted(
+            candles,
+            key=lambda candle: candle.timestamp,
+        )
         new_results = []
+
+        previous_prices = self._prices_by_symbol.setdefault(
+            cleaned_symbol, []
+        )
 
         for candle in ordered_candles:
             timestamp = candle.timestamp
+            price = float(candle.close)
 
-            previous_timestamp = self._last_timestamp.get(cleaned_symbol)
-            if previous_timestamp is not None and timestamp <= previous_timestamp:
+            # Keep the latest observed price for portfolio valuation,
+            # even if this timestamp has already been processed.
+            last_timestamp = self._last_timestamp.get(cleaned_symbol)
+
+            if last_timestamp is not None and timestamp <= last_timestamp:
+                if timestamp == last_timestamp:
+                    if not math.isfinite(price) or price <= 0:
+                        raise ValueError(
+                            "Candle close must be a positive finite number"
+                        )
+                    self.latest_prices[cleaned_symbol] = price
                 continue
 
-            price = float(candle.close)
+            if not math.isfinite(price) or price <= 0:
+                raise ValueError(
+                    "Candle close must be a positive finite number"
+                )
+
             self.latest_prices[cleaned_symbol] = price
 
-            previous_prices = [
-                result.price
-                for result in self.results
-                if result.timestamp < timestamp
-            ]
-
-            # Use only earlier prices to avoid looking ahead.
+            # Only use this symbol's earlier prices. This avoids
+            # mixing price histories when tracking multiple symbols.
             if len(previous_prices) < self.moving_average_period:
-                signal = "HOLD"
                 moving_average = None
+                signal = "HOLD"
             else:
-                recent_prices = previous_prices[-self.moving_average_period:]
+                recent_prices = previous_prices[
+                    -self.moving_average_period:
+                ]
                 moving_average = sum(recent_prices) / len(recent_prices)
-                signal = generate_signal(price, moving_average)
+
+                # Equality must result in HOLD, not an invalid None.
+                if math.isclose(price, moving_average, rel_tol=1e-12):
+                    signal = "HOLD"
+                else:
+                    signal = generate_signal(price, moving_average)
+                    if signal not in {"BUY", "SELL", "HOLD"}:
+                        signal = "HOLD"
 
             trade = self.simulator.process_candle(
                 symbol=cleaned_symbol,
@@ -104,6 +131,7 @@ class IntradayRunner:
 
             self.results.append(result)
             new_results.append(result)
+            previous_prices.append(price)
             self._last_timestamp[cleaned_symbol] = timestamp
 
         return new_results

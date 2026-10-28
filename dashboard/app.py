@@ -14,7 +14,7 @@ from backtesting.backtester import Backtester
 from bot.intraday_data import get_intraday_candles
 from bot.paper_simulator import PaperSimulator
 from bot.intraday_runner import IntradayRunner
-
+import plotly.graph_objects as go
 
 st.set_page_config(
     page_title="Paper Trading Bot",
@@ -414,7 +414,6 @@ else:
                 "Historical results do not predict future performance."
             )
 
-
 # =========================================================
 # INTRADAY PAPER SIMULATION
 # =========================================================
@@ -427,8 +426,9 @@ st.caption(
 )
 
 st.warning(
-    "Yahoo Finance data may be delayed or incomplete. This simulation "
-    "is for testing and learning, not a prediction of future results."
+    "Yahoo Finance data may be delayed or incomplete. "
+    "Refresh frequency does not guarantee that new market data "
+    "will be available. This simulation is for learning only."
 )
 
 intraday_period = st.selectbox(
@@ -440,9 +440,29 @@ intraday_period = st.selectbox(
 
 intraday_interval = st.selectbox(
     "Candle interval",
-    options=["5m", "15m", "30m", "60m"],
+    options=["1m", "5m", "15m", "30m", "60m"],
     index=0,
     key="intraday_interval",
+    help="Each candle summarizes the price activity over this interval.",
+)
+
+refresh_seconds = st.selectbox(
+    "Check for new data every",
+    options=[15, 30, 60, 300],
+    index=1,
+    format_func=lambda seconds: (
+        f"{seconds} seconds"
+        if seconds < 60
+        else f"{seconds // 60} minute(s)"
+    ),
+    key="intraday_refresh_seconds",
+)
+
+auto_refresh = st.checkbox(
+    "Enable automatic refresh",
+    value=True,
+    key="intraday_auto_refresh",
+    help="Automatically check for new candles while this page is open.",
 )
 
 intraday_starting_cash = st.number_input(
@@ -463,13 +483,18 @@ intraday_shares = st.number_input(
     key="intraday_shares",
 )
 
+st.caption(
+    "Starting a new simulation resets its paper cash, holdings, "
+    "and trade history. Ordinary refreshes preserve them."
+)
+
 if st.button(
-    "Fetch and Process Intraday Data",
+    "Start / Reset Intraday Simulation",
     type="primary",
     key="run_intraday_simulation",
 ):
     try:
-        with st.spinner("Fetching intraday candles..."):
+        with st.spinner("Fetching initial intraday candles..."):
             candles = get_intraday_candles(
                 symbol=symbol,
                 period=intraday_period,
@@ -477,9 +502,9 @@ if st.button(
             )
 
         if not candles:
-            raise ValueError(
-                "No intraday candles were returned."
-            )
+            raise ValueError("No intraday candles were returned.")
+
+        candles = sorted(candles, key=lambda candle: candle.timestamp)
 
         simulator = PaperSimulator(
             starting_cash=float(intraday_starting_cash)
@@ -491,171 +516,243 @@ if st.button(
             shares=int(intraday_shares),
         )
 
-        results = runner.process_candles(
-            symbol,
-            candles,
-        )
+        runner.process_candles(symbol, candles)
 
         st.session_state["intraday_output"] = {
             "symbol": symbol,
             "period": intraday_period,
             "interval": intraday_interval,
-            "results": results,
+            "starting_cash": float(intraday_starting_cash),
+            "shares": int(intraday_shares),
             "runner": runner,
             "simulator": simulator,
             "candles": candles,
+            "last_refresh": pd.Timestamp.now().isoformat(),
         }
 
     except Exception as exc:
-        st.error(
-            f"Intraday simulation failed: {exc}"
-        )
+        st.error(f"Could not start the intraday simulation: {exc}")
 
 
-# =========================================================
-# INTRADAY RESULTS
-# =========================================================
-
+# Determine whether the saved simulation matches the current settings.
 intraday_output = st.session_state.get("intraday_output")
 
-if intraday_output is not None:
-    if intraday_output["symbol"] != symbol:
+settings_match = (
+    intraday_output is not None
+    and intraday_output["symbol"] == symbol
+    and intraday_output["period"] == intraday_period
+    and intraday_output["interval"] == intraday_interval
+    and intraday_output["starting_cash"] == float(intraday_starting_cash)
+    and intraday_output["shares"] == int(intraday_shares)
+)
+
+# Automatic refresh runs only while a compatible simulation is active.
+run_every = (
+    refresh_seconds
+    if auto_refresh and settings_match
+    else None
+)
+
+
+@st.fragment(run_every=run_every)
+def render_intraday_results():
+    """Refresh and render the intraday paper simulation."""
+
+    output = st.session_state.get("intraday_output")
+
+    if output is None:
         st.info(
-            "The displayed intraday results belong to "
-            f"{intraday_output['symbol']}. Fetch data again to run "
-            f"a fresh simulation for {symbol}."
+            "Choose your settings and click Start / Reset Intraday "
+            "Simulation to begin."
+        )
+        return
+
+    current_settings_match = (
+        output["symbol"] == symbol
+        and output["period"] == intraday_period
+        and output["interval"] == intraday_interval
+        and output["starting_cash"] == float(intraday_starting_cash)
+        and output["shares"] == int(intraday_shares)
+    )
+
+    if not current_settings_match:
+        st.info(
+            "Your settings have changed. Click Start / Reset Intraday "
+            "Simulation to begin a new simulation with these settings. "
+            "The previous simulation has not been erased."
+        )
+        return
+
+    runner = output["runner"]
+    simulator = output["simulator"]
+
+    # On each fragment rerun, fetch the current window of candles.
+    # The runner skips previously processed timestamps, preventing
+    # duplicate simulated trades.
+    try:
+        with st.spinner("Checking for updated market data..."):
+            latest_candles = get_intraday_candles(
+                symbol=output["symbol"],
+                period=output["period"],
+                interval=output["interval"],
+            )
+
+        if not latest_candles:
+            raise ValueError("No intraday candles were returned.")
+
+        latest_candles = sorted(
+            latest_candles,
+            key=lambda candle: candle.timestamp,
         )
 
+        runner.process_candles(output["symbol"], latest_candles)
+
+        output["candles"] = latest_candles
+        output["last_refresh"] = pd.Timestamp.now().isoformat()
+        st.session_state["intraday_output"] = output
+
+    except Exception as exc:
+        st.warning(
+            "Could not refresh market data. The previous chart and "
+            f"paper portfolio are being retained. Details: {exc}"
+        )
+
+    candles = output["candles"]
+
+    if not candles:
+        st.info("No candles are available to display yet.")
+        return
+
+    st.subheader(f"{output['symbol']} Intraday Results")
+
+    st.caption(
+        f"Last successful data fetch: {output['last_refresh']} · "
+        f"Candle interval: {output['interval']} · "
+        f"Automatic refresh: "
+        f"{'on' if auto_refresh else 'off'}"
+    )
+
+    latest_candle = candles[-1]
+    latest_price = runner.latest_prices.get(
+        output["symbol"],
+        latest_candle.close,
+    )
+
+    portfolio_value = runner.portfolio_value()
+    profit_loss = simulator.profit_loss(runner.latest_prices)
+
+    col1, col2, col3, col4 = st.columns(4)
+
+    col1.metric(
+        "Latest Observed Price",
+        f"${latest_price:,.2f}",
+    )
+
+    col2.metric(
+        "Simulated Cash",
+        f"${simulator.cash:,.2f}",
+    )
+
+    col3.metric(
+        "Portfolio Value",
+        f"${portfolio_value:,.2f}",
+    )
+
+    col4.metric(
+        "Paper Profit / Loss",
+        f"${profit_loss:,.2f}",
+        delta=f"{profit_loss:+,.2f}",
+    )
+
+    holdings = simulator.positions.get(output["symbol"], 0)
+    st.metric("Shares Held", holdings)
+
+    st.subheader("Intraday Candlestick Chart")
+
+    figure = go.Figure(
+        data=[
+            go.Candlestick(
+                x=[candle.timestamp for candle in candles],
+                open=[candle.open for candle in candles],
+                high=[candle.high for candle in candles],
+                low=[candle.low for candle in candles],
+                close=[candle.close for candle in candles],
+                increasing_line_color="#16a34a",
+                decreasing_line_color="#dc2626",
+                name=output["symbol"],
+            )
+        ]
+    )
+
+    figure.update_layout(
+        title=f"{output['symbol']} Intraday Price Action",
+        xaxis_title="Time",
+        yaxis_title="Price ($)",
+        xaxis_rangeslider_visible=False,
+        height=600,
+        margin=dict(l=20, r=20, t=60, b=20),
+    )
+
+    st.plotly_chart(
+        figure,
+        use_container_width=True,
+    )
+
+    st.subheader("Signal History")
+
+    if runner.results:
+        signals_frame = pd.DataFrame(
+            [
+                {
+                    "Timestamp": result.timestamp.isoformat(),
+                    "Price ($)": result.price,
+                    "Moving Average ($)": result.moving_average,
+                    "Signal": result.signal,
+                    "Trade Executed": result.trade_executed,
+                }
+                for result in runner.results
+            ]
+        )
+
+        st.dataframe(
+            signals_frame,
+            use_container_width=True,
+            hide_index=True,
+        )
     else:
-        runner = intraday_output["runner"]
-        simulator = intraday_output["simulator"]
-        results = intraday_output["results"]
-        candles = intraday_output["candles"]
+        st.info("No candle results have been processed yet.")
 
-        st.subheader(
-            f"{symbol} Intraday Results"
+    st.subheader("Simulated Trade History")
+
+    if simulator.trades:
+        trades_frame = pd.DataFrame(
+            [
+                {
+                    "Timestamp": trade.timestamp.isoformat(),
+                    "Symbol": trade.symbol,
+                    "Side": trade.side,
+                    "Shares": trade.shares,
+                    "Price ($)": trade.price,
+                    "Total ($)": trade.total,
+                }
+                for trade in simulator.trades
+            ]
         )
 
-        latest_candle = candles[-1]
-
-        st.caption(
-            f"Latest returned candle: "
-            f"{latest_candle.timestamp.isoformat()} · "
-            f"Interval: {intraday_output['interval']} · "
-            "Timestamp as provided by the data source"
+        st.dataframe(
+            trades_frame,
+            use_container_width=True,
+            hide_index=True,
         )
+    else:
+        st.info("No simulated trades have been executed.")
 
-        latest_price = latest_candle.close
-        portfolio_value = runner.portfolio_value()
-        profit_loss = simulator.profit_loss(
-            runner.latest_prices
-        )
+    st.caption(
+        "This is a paper simulation, not live trading. Refreshing "
+        "does not guarantee new data, and an in-progress candle may "
+        "change before it is complete. Fees, slippage, and taxes "
+        "are not included."
+    )
 
-        col1, col2, col3, col4 = st.columns(4)
 
-        col1.metric(
-            "Latest Candle Close",
-            f"${latest_price:,.2f}",
-        )
-
-        col2.metric(
-            "Simulated Cash",
-            f"${simulator.cash:,.2f}",
-        )
-
-        col3.metric(
-            "Portfolio Value",
-            f"${portfolio_value:,.2f}",
-        )
-
-        col4.metric(
-            "Paper Profit / Loss",
-            f"${profit_loss:,.2f}",
-            delta=f"{profit_loss:+,.2f}",
-        )
-
-        holdings = simulator.positions.get(symbol, 0)
-
-        st.metric(
-            "Shares Held",
-            holdings,
-        )
-
-        st.subheader("Intraday Closing Prices")
-
-        chart_frame = pd.DataFrame(
-            {
-                "Close ($)": [
-                    candle.close for candle in candles
-                ],
-            },
-            index=[
-                candle.timestamp for candle in candles
-            ],
-        )
-
-        st.line_chart(
-            chart_frame,
-            y_label="Price ($)",
-        )
-
-        st.subheader("Signal History")
-
-        if results:
-            signals_frame = pd.DataFrame(
-                [
-                    {
-                        "Timestamp": result.timestamp.isoformat(),
-                        "Price ($)": result.price,
-                        "Moving Average ($)": result.moving_average,
-                        "Signal": result.signal,
-                        "Trade Executed": result.trade_executed,
-                    }
-                    for result in results
-                ]
-            )
-
-            st.dataframe(
-                signals_frame,
-                use_container_width=True,
-                hide_index=True,
-            )
-
-        else:
-            st.info(
-                "No new candles were processed."
-            )
-
-        st.subheader("Simulated Trade History")
-
-        if simulator.trades:
-            trades_frame = pd.DataFrame(
-                [
-                    {
-                        "Timestamp": trade.timestamp.isoformat(),
-                        "Symbol": trade.symbol,
-                        "Side": trade.side,
-                        "Shares": trade.shares,
-                        "Price ($)": trade.price,
-                        "Total ($)": trade.total,
-                    }
-                    for trade in simulator.trades
-                ]
-            )
-
-            st.dataframe(
-                trades_frame,
-                use_container_width=True,
-                hide_index=True,
-            )
-
-        else:
-            st.info(
-                "No simulated trades were executed."
-            )
-
-        st.caption(
-            "Each fetch starts a new simulation. Trades are not "
-            "preserved across separate runs. Fees, slippage, and taxes "
-            "are not included."
-        )
+render_intraday_results()
