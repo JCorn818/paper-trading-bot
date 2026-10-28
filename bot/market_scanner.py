@@ -1,0 +1,128 @@
+"""Rank stock candidates using historical price and volume data."""
+
+from dataclasses import dataclass
+
+import pandas as pd
+from datetime import date, timedelta
+
+import yfinance as yf
+
+@dataclass(frozen=True)
+class ScanResult:
+    symbol: str
+    score: float
+    latest_price: float
+    change_percent: float
+    average_volume: float
+
+
+def score_stock(symbol: str, history: pd.DataFrame) -> ScanResult | None:
+    """Score a stock using recent momentum and average trading volume.
+
+    Returns None when the input data is insufficient or invalid.
+    Expected columns: Close and Volume.
+    """
+    cleaned_symbol = symbol.strip().upper()
+    if not cleaned_symbol:
+        raise ValueError("Stock symbol cannot be empty")
+
+    if not isinstance(history, pd.DataFrame):
+        raise TypeError("history must be a pandas DataFrame")
+
+    if not {"Close", "Volume"}.issubset(history.columns):
+        return None
+
+    data = history[["Close", "Volume"]].copy()
+    data["Close"] = pd.to_numeric(data["Close"], errors="coerce")
+    data["Volume"] = pd.to_numeric(data["Volume"], errors="coerce")
+    data = data.dropna()
+
+    if len(data) < 2:
+        return None
+
+    if (
+        (data["Close"] <= 0).any()
+        or (data["Volume"] < 0).any()
+    ):
+        return None
+
+    first_close = float(data["Close"].iloc[0])
+    latest_price = float(data["Close"].iloc[-1])
+
+    change_percent = (latest_price / first_close - 1) * 100
+    average_volume = float(data["Volume"].mean())
+
+    # Initial transparent ranking rule: recent percentage momentum.
+    # Volume is reported for inspection, not yet used as a score multiplier.
+    score = change_percent
+
+    return ScanResult(
+        symbol=cleaned_symbol,
+        score=score,
+        latest_price=latest_price,
+        change_percent=change_percent,
+        average_volume=average_volume,
+    )
+
+
+def rank_stocks(
+    histories: dict[str, pd.DataFrame],
+) -> list[ScanResult]:
+    """Rank valid stocks from highest to lowest momentum score."""
+    results = []
+
+    for symbol, history in histories.items():
+        result = score_stock(symbol, history)
+        if result is not None:
+            results.append(result)
+
+    return sorted(results, key=lambda item: item.score, reverse=True)
+
+
+def fetch_stock_history(
+    symbol: str,
+    lookback_days: int = 30,
+) -> pd.DataFrame:
+    """Fetch daily closing prices and volume for scanner analysis."""
+    cleaned_symbol = symbol.strip().upper()
+
+    if not cleaned_symbol:
+        raise ValueError("Stock symbol cannot be empty")
+
+    if (
+        not isinstance(lookback_days, int)
+        or isinstance(lookback_days, bool)
+        or lookback_days < 2
+    ):
+        raise ValueError("lookback_days must be an integer of at least 2")
+
+    end_date = date.today() + timedelta(days=1)
+    start_date = end_date - timedelta(days=lookback_days)
+
+    history = yf.Ticker(cleaned_symbol).history(
+        start=start_date.isoformat(),
+        end=end_date.isoformat(),
+        interval="1d",
+        auto_adjust=True,
+        actions=False,
+    )
+
+    if history.empty or not {"Close", "Volume"}.issubset(history.columns):
+        raise ValueError(
+            f"No usable price and volume data found for {cleaned_symbol}"
+        )
+
+    data = history[["Close", "Volume"]].copy()
+    data["Close"] = pd.to_numeric(data["Close"], errors="coerce")
+    data["Volume"] = pd.to_numeric(data["Volume"], errors="coerce")
+    data = data.dropna()
+
+    if len(data) < 2:
+        raise ValueError(
+            f"Insufficient valid historical data for {cleaned_symbol}"
+        )
+
+    if (data["Close"] <= 0).any() or (data["Volume"] < 0).any():
+        raise ValueError(f"Invalid price or volume data for {cleaned_symbol}")
+
+    return data
