@@ -1,7 +1,7 @@
 """Rank stock candidates using historical price and volume data."""
 
 from dataclasses import dataclass
-
+from collections.abc import Callable, Iterable
 import pandas as pd
 from datetime import date, timedelta
 
@@ -126,3 +126,42 @@ def fetch_stock_history(
         raise ValueError(f"Invalid price or volume data for {cleaned_symbol}")
 
     return data
+
+
+def scan_stocks(
+    symbols: Iterable[str],
+    history_fetcher: Callable[[str], pd.DataFrame] | None = None,
+) -> list[ScanResult]:
+    """Fetch and rank multiple stocks, skipping individual data failures.
+
+    The optional history_fetcher makes the scanner easy to test without
+    making live Yahoo Finance requests.
+    """
+    if history_fetcher is None:
+        history_fetcher = fetch_stock_history
+
+    results: list[ScanResult] = []
+    seen_symbols: set[str] = set()
+
+    for symbol in symbols:
+        if not isinstance(symbol, str) or not symbol.strip():
+            continue
+
+        cleaned_symbol = symbol.strip().upper()
+
+        if cleaned_symbol in seen_symbols:
+            continue
+
+        seen_symbols.add(cleaned_symbol)
+
+        try:
+            history = history_fetcher(cleaned_symbol)
+            result = score_stock(cleaned_symbol, history)
+        except Exception:
+            # One unavailable symbol should not stop the entire scan.
+            continue
+
+        if result is not None:
+            results.append(result)
+
+    return sorted(results, key=lambda item: item.score, reverse=True)
