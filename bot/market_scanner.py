@@ -14,7 +14,22 @@ class ScanResult:
     latest_price: float
     change_percent: float
     average_volume: float
+@dataclass(frozen=True)
+class ScanFailure:
+    symbol: str
+    reason: str
 
+
+@dataclass(frozen=True)
+class ScanReport:
+    results: list[ScanResult]
+    failures: list[ScanFailure]
+    symbols_received: int
+    symbols_scanned: int
+
+    @property
+    def symbols_skipped(self) -> int:
+        return len(self.failures)
 
 def score_stock(symbol: str, history: pd.DataFrame) -> ScanResult | None:
     """Score a stock using recent momentum and average trading volume.
@@ -165,3 +180,66 @@ def scan_stocks(
             results.append(result)
 
     return sorted(results, key=lambda item: item.score, reverse=True)
+def scan_stocks_detailed(
+    symbols: Iterable[str],
+    history_fetcher: Callable[[str], pd.DataFrame] | None = None,
+) -> ScanReport:
+    """Scan symbols and report successful results and failures."""
+    if history_fetcher is None:
+        history_fetcher = fetch_stock_history
+
+    results: list[ScanResult] = []
+    failures: list[ScanFailure] = []
+    seen_symbols: set[str] = set()
+    symbols_received = 0
+
+    for symbol in symbols:
+        symbols_received += 1
+
+        if not isinstance(symbol, str) or not symbol.strip():
+            failures.append(
+                ScanFailure(str(symbol), "Invalid or empty symbol")
+            )
+            continue
+
+        cleaned_symbol = symbol.strip().upper()
+
+        if cleaned_symbol in seen_symbols:
+            failures.append(
+                ScanFailure(cleaned_symbol, "Duplicate symbol")
+            )
+            continue
+
+        seen_symbols.add(cleaned_symbol)
+
+        try:
+            history = history_fetcher(cleaned_symbol)
+            result = score_stock(cleaned_symbol, history)
+        except Exception as exc:
+            failures.append(
+                ScanFailure(
+                    cleaned_symbol,
+                    str(exc) or type(exc).__name__,
+                )
+            )
+            continue
+
+        if result is None:
+            failures.append(
+                ScanFailure(
+                    cleaned_symbol,
+                    "Insufficient or invalid price/volume data",
+                )
+            )
+            continue
+
+        results.append(result)
+
+    results.sort(key=lambda item: item.score, reverse=True)
+
+    return ScanReport(
+        results=results,
+        failures=failures,
+        symbols_received=symbols_received,
+        symbols_scanned=len(results),
+    )
