@@ -1,4 +1,3 @@
-
 from datetime import date, timedelta
 
 import pandas as pd
@@ -14,6 +13,9 @@ from backtesting.backtester import Backtester
 from bot.intraday_data import get_intraday_candles
 from bot.paper_simulator import PaperSimulator
 from bot.intraday_runner import IntradayRunner
+from bot.market_scanner import scan_universe
+from bot.scanner_display import failures_frame, results_frame
+from config.universes import get_universe, list_universes
 import plotly.graph_objects as go
 
 st.set_page_config(
@@ -25,7 +27,7 @@ st.set_page_config(
 st.title("📈 Paper Trading Bot")
 st.caption(
     "Historical-data backtests · Intraday paper simulation · "
-    "No live orders"
+    "Market scanner · No live orders"
 )
 
 
@@ -756,3 +758,80 @@ def render_intraday_results():
 
 
 render_intraday_results()
+
+
+# =========================================================
+# MARKET SCANNER
+# =========================================================
+
+st.divider()
+st.header("🔎 Market Scanner")
+st.caption(
+    "Rank a group of stocks by recent price momentum. "
+    "Edit the groups in config/universes.py."
+)
+
+universe_names = list_universes()
+
+selected_universe = st.selectbox(
+    "Stock universe",
+    universe_names,
+    format_func=lambda name: name.replace("_", " ").title(),
+    key="scanner_universe",
+)
+
+universe_symbols = get_universe(selected_universe)
+
+st.caption(
+    f"{len(universe_symbols)} symbols: " + ", ".join(universe_symbols)
+)
+
+if st.button("Scan Universe", key="scan_universe_button"):
+    with st.spinner(f"Scanning {len(universe_symbols)} symbols..."):
+        try:
+            scan_report = scan_universe(selected_universe)
+        except Exception as exc:
+            st.error(f"Scan failed: {exc}")
+        else:
+            st.session_state["scanner_output"] = {
+                "universe": selected_universe,
+                "report": scan_report,
+            }
+
+scanner_output = st.session_state.get("scanner_output")
+
+if (
+    scanner_output is not None
+    and scanner_output["universe"] == selected_universe
+):
+    scan_report = scanner_output["report"]
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Symbols Received", scan_report.symbols_received)
+    m2.metric("Symbols Scanned", scan_report.symbols_scanned)
+    m3.metric("Symbols Skipped", scan_report.symbols_skipped)
+
+    if scan_report.results:
+        st.dataframe(
+            results_frame(scan_report),
+            use_container_width=True,
+            hide_index=True,
+        )
+    else:
+        st.info("No symbols could be scored in this scan.")
+
+    if scan_report.failures:
+        with st.expander(
+            f"Skipped symbols ({scan_report.symbols_skipped})"
+        ):
+            st.dataframe(
+                failures_frame(scan_report),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+    st.caption(
+        "Ranking uses price change over roughly the last 30 days. "
+        "This is a research list, not a buy recommendation. Data comes "
+        "from Yahoo Finance and may be delayed or incomplete."
+    )
