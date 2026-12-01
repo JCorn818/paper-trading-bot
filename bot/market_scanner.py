@@ -7,6 +7,8 @@ from datetime import date, timedelta
 
 import yfinance as yf
 
+from config.universes import get_universe
+
 @dataclass(frozen=True)
 class ScanResult:
     symbol: str
@@ -242,4 +244,18 @@ def scan_stocks_detailed(
         failures=failures,
         symbols_received=symbols_received,
         symbols_scanned=len(results),
+    )
+
+
+def scan_universe(
+    universe_name: str,
+    history_fetcher: Callable[[str], pd.DataFrame] | None = None,
+) -> ScanReport:
+    """Scan every symbol in a named universe from config/universes.py.
+
+    Raises ValueError if the universe name is unknown.
+    """
+    return scan_stocks_detailed(
+        get_universe(universe_name),
+        history_fetcher=history_fetcher,
     )
