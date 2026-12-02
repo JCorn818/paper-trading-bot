@@ -3,3 +3,5 @@ pandas
 yfinance
 pytest
 plotly
+tzdata
+anthropic
