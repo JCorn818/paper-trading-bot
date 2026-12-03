@@ -150,3 +150,34 @@ def test_invalid_limits_are_rejected():
     ):
         with pytest.raises(ValueError):
             RiskLimits(**bad)
+
+
+def test_unlimited_trades_per_day():
+    account = make_account()
+    from datetime import datetime, timezone
+
+    stamp = datetime(2026, 12, 1, 15, 0, tzinfo=timezone.utc)
+
+    for i in range(30):
+        account.buy("AAA", 1, 1.0, timestamp=stamp)
+        account.sell("AAA", 1, 1.0, timestamp=stamp)
+
+    unlimited = RiskEngine(RiskLimits(max_trades_per_day=None))
+    capped = RiskEngine(RiskLimits(max_trades_per_day=20))
+
+    assert unlimited.size_buy(account, "BBB", 10.0, 10_000.0, TODAY).approved
+    assert not capped.size_buy(account, "BBB", 10.0, 10_000.0, TODAY).approved
+
+    with pytest.raises(ValueError):
+        RiskLimits(max_trades_per_day=0)
+
+
+def test_buy_sizing_accounts_for_a_higher_slippage_estimate():
+    account = make_account()
+    risk = engine(max_trade_value=1_000.0, max_position_pct=1.0, min_cash_reserve_pct=0.0)
+
+    normal = risk.size_buy(account, "AAA", 10.0, 10_000.0, TODAY)
+    costly = risk.size_buy(account, "AAA", 10.0, 10_000.0, TODAY, slippage_bps=1_000)  # 10%
+
+    assert normal.shares == 100
+    assert costly.shares == 90  # $11 per share fill -> 90 shares under $1,000

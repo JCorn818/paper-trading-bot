@@ -294,3 +294,140 @@ def test_select_candidates_takes_top_positive_momentum():
     assert select_candidates("u", top_n=2, scanner=scanner) == ["A", "B"]
     assert select_candidates("u", top_n=0, scanner=scanner) == ["A", "B", "C"]
     assert select_candidates("u", top_n=10, min_score=None, scanner=scanner) == ["A", "B", "C", "D"]
+
+
+# ------------------ day-trading features ------------------
+
+from datetime import timezone as _tz
+
+
+def five_minute(closes, last_start):
+    """5-minute candles whose final candle starts at `last_start`."""
+    first = last_start - timedelta(minutes=5 * (len(closes) - 1))
+    return [
+        IntradayCandle(first + timedelta(minutes=5 * i), c, c + 0.2, c - 0.2, c, 1000)
+        for i, c in enumerate(closes)
+    ]
+
+
+MIDDAY = datetime(2026, 12, 1, 12, 0, tzinfo=NY)  # open market
+INTRADAY = AutoTraderConfig(interval="5m", period="5d")
+
+
+def intraday_trader(data, now, config=INTRADAY, **kwargs):
+    trader = make_trader(data, config=config, **kwargs)
+    trader.now_fn = lambda: now
+    return trader
+
+
+def test_intraday_candles_trade_when_they_finish():
+    now = MIDDAY + timedelta(minutes=1)  # the 11:55 candle finished at 12:00
+    data = {"AAPL": five_minute(BUY_CLOSES, MIDDAY - timedelta(minutes=5))}
+    report = intraday_trader(data, now).run_cycle(["AAPL"])
+
+    assert report.actions[0].action == "BUY"
+
+
+def test_flatten_window_sells_everything_and_blocks_new_buys():
+    account = PaperAccount(10_000.0, CostModel(slippage_bps=0))
+    account.buy("HELD", 5, 100.0)
+    near_close = datetime(2026, 12, 1, 15, 55, tzinfo=NY)
+    data = {
+        "HELD": five_minute([100.0] * 26, near_close - timedelta(minutes=5)),
+        "NEW": five_minute(BUY_CLOSES, near_close - timedelta(minutes=5)),
+    }
+    config = AutoTraderConfig(interval="5m", period="5d", flatten_minutes_before_close=10)
+    report = intraday_trader(data, near_close, config=config, account=account).run_cycle(["NEW"])
+
+    assert report.closing_window
+    assert "HELD" not in account.positions
+    assert "NEW" not in account.positions  # the BUY signal was blocked
+    flattened = [a for a in report.actions if a.signal == "FLATTEN"]
+    assert [a.symbol for a in flattened] == ["HELD"]
+    assert any("Closing window" in a.reason for a in report.actions if a.symbol == "NEW")
+
+
+def test_flatten_does_nothing_outside_the_closing_window():
+    account = PaperAccount(10_000.0, CostModel(slippage_bps=0))
+    account.buy("HELD", 5, 100.0)
+    data = {"HELD": five_minute([100.0] * 26, MIDDAY - timedelta(minutes=5))}
+    config = AutoTraderConfig(interval="5m", period="5d", flatten_minutes_before_close=10)
+    report = intraday_trader(data, MIDDAY + timedelta(minutes=1), config=config, account=account).run_cycle([])
+
+    assert not report.closing_window
+    assert "HELD" in account.positions
+
+
+def test_cooldown_blocks_an_immediate_rebuy_then_allows_it():
+    account = PaperAccount(10_000.0, CostModel(slippage_bps=0))
+    sold_at = MIDDAY - timedelta(minutes=2)
+    account.buy("AAPL", 1, 100.0, timestamp=sold_at - timedelta(minutes=30))
+    account.sell("AAPL", 1, 100.0, timestamp=sold_at)
+    data = {"AAPL": five_minute(BUY_CLOSES, MIDDAY - timedelta(minutes=5))}
+    config = AutoTraderConfig(interval="5m", period="5d", reentry_cooldown_minutes=5)
+
+    blocked = intraday_trader(data, MIDDAY + timedelta(minutes=1), config=config, account=account).run_cycle(["AAPL"])
+
+    assert blocked.actions[0].action == "SKIP"
+    assert "Cooling down" in blocked.actions[0].reason
+
+    account.last_candle.clear()
+    allowed = intraday_trader(data, MIDDAY + timedelta(minutes=10), config=config, account=account).run_cycle(["AAPL"])
+
+    assert allowed.actions[0].action == "BUY"
+
+
+def test_per_symbol_slippage_is_used_for_fills():
+    data = {"THIN": daily(BUY_CLOSES)}
+    trader = make_trader(data)
+    trader.slippage_fn = lambda symbol: 100.0  # 1%
+    trader.run_cycle(["THIN"])
+    trade = trader.account.trades[0]
+
+    assert trade.fill_price == pytest.approx(trade.reference_price * 1.01)
+
+
+def test_a_broken_slippage_function_does_not_stop_trading():
+    trader = make_trader({"AAPL": daily(BUY_CLOSES)})
+
+    def broken(symbol):
+        raise RuntimeError("boom")
+
+    trader.slippage_fn = broken
+    report = trader.run_cycle(["AAPL"])
+
+    assert report.actions[0].action == "BUY"
+
+
+def test_prefetch_hook_is_called_with_every_tracked_symbol():
+    calls = []
+
+    class Source:
+        def prefetch(self, symbols, period, interval):
+            calls.append((list(symbols), period, interval))
+
+        def __call__(self, symbol, period, interval):
+            return daily(QUIET_CLOSES)
+
+    account = PaperAccount(10_000.0, CostModel(slippage_bps=0))
+    account.buy("HELD", 1, 100.0)
+    trader = make_trader({}, account=account)
+    trader.candle_fetcher = Source()
+    trader.run_cycle(["AAA", "BBB"])
+
+    assert calls == [(["AAA", "BBB", "HELD"], "1y", "1d")]
+
+
+def test_a_failing_prefetch_falls_back_to_single_fetches():
+    class Source:
+        def prefetch(self, *args):
+            raise RuntimeError("rate limited")
+
+        def __call__(self, symbol, period, interval):
+            return daily(BUY_CLOSES)
+
+    trader = make_trader({})
+    trader.candle_fetcher = Source()
+    report = trader.run_cycle(["AAPL"])
+
+    assert report.actions[0].action == "BUY"

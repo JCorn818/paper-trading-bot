@@ -227,3 +227,13 @@ def test_reset_clears_everything_but_keeps_cost_model():
     assert account.positions == {}
     assert account.trades == []
     assert account.cost_model == costs
+
+
+def test_slippage_override_applies_to_buys_and_sells():
+    account = make(costs=CostModel(slippage_bps=0))
+    buy = account.buy("THIN", 10, 10.0, slippage_bps=200)  # 2%
+    sell = account.sell("THIN", 10, 10.0, slippage_bps=200)
+
+    assert buy.fill_price == pytest.approx(10.2)
+    assert sell.fill_price == pytest.approx(9.8)
+    assert sell.realized_pnl == pytest.approx(-4.0)

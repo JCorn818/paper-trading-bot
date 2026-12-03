@@ -84,3 +84,93 @@ def test_frame_conversion_errors():
 
     with pytest.raises(ValueError, match="missing columns"):
         _frame_to_candles(pd.DataFrame({"Close": [1.0]}, index=pd.DatetimeIndex(["2026-12-01"])))
+
+
+# ----------------------- batch downloads -----------------------
+
+from bot.candle_source import BatchCandleSource, _frames_by_symbol, get_candles_batch
+
+
+def make_frame(symbols, rows=3, fields_first=False, bad=()):
+    index = pd.DatetimeIndex(
+        ["2026-11-30", "2026-12-01", "2026-12-02"][:rows], tz="America/New_York"
+    )
+    columns = {}
+
+    for symbol in symbols:
+        base = 10.0
+
+        for field, value in (("Open", base), ("High", base + 1), ("Low", base - 1), ("Close", base + 0.5), ("Volume", 1000)):
+            series = [value] * rows
+
+            if symbol in bad:
+                series = [float("nan")] * rows
+
+            columns[(field, symbol) if fields_first else (symbol, field)] = series
+
+    return pd.DataFrame(columns, index=index)
+
+
+def test_frames_split_by_symbol_for_either_column_order():
+    for fields_first in (False, True):
+        frame = make_frame(["AAA", "BBB"], fields_first=fields_first)
+        parts = _frames_by_symbol(frame, ["AAA", "BBB", "MISSING"])
+
+        assert set(parts) == {"AAA", "BBB"}
+        assert list(parts["AAA"].columns) == ["Open", "High", "Low", "Close", "Volume"]
+
+
+def test_single_ticker_frame_without_ticker_level():
+    flat = make_frame(["AAA"])[("AAA")]
+
+    assert set(_frames_by_symbol(flat, ["AAA"])) == {"AAA"}
+    assert _frames_by_symbol(flat, ["AAA", "BBB"]) == {}
+
+
+def test_batch_fetch_leaves_out_symbols_with_no_data():
+    frame = make_frame(["AAA", "BBB", "DEAD"], bad=("DEAD",))
+    result = get_candles_batch(["aaa", "bbb", "dead", "gone"], downloader=lambda t, p, i: frame)
+
+    assert set(result) == {"AAA", "BBB"}
+    assert result["AAA"][0].close == 10.5
+    assert get_candles_batch([], downloader=lambda t, p, i: frame) == {}
+
+
+def test_batch_source_prefetches_then_serves_from_cache():
+    frame = make_frame(["AAA", "BBB"])
+    downloads, singles = [], []
+    clock = {"t": 0.0}
+
+    def downloader(tickers, period, interval):
+        downloads.append(list(tickers))
+        return frame
+
+    def single(symbol, period, interval):
+        singles.append(symbol)
+        return ["single"]
+
+    source = BatchCandleSource(downloader, chunk_size=2, ttl_seconds=30, clock=lambda: clock["t"], single_fetcher=single)
+    source.prefetch(["AAA", "BBB", "GONE"], "5d", "5m")
+
+    assert downloads == [["AAA", "BBB"], ["GONE"]]  # chunked
+
+    assert source("aaa", "5d", "5m")[0].close == 10.5
+    assert singles == []
+
+    with pytest.raises(ValueError, match="no data"):
+        source("GONE", "5d", "5m")  # known-missing: no slow retry
+
+    clock["t"] = 100.0  # cache expired
+    assert source("AAA", "5d", "5m") == ["single"]
+    assert source("OTHER", "5d", "5m") == ["single"]  # never prefetched
+    assert singles == ["AAA", "OTHER"]
+
+
+def test_batch_source_survives_a_failed_download():
+    def downloader(tickers, period, interval):
+        raise RuntimeError("rate limited")
+
+    source = BatchCandleSource(downloader, single_fetcher=lambda s, p, i: ["fallback"])
+    source.prefetch(["AAA"], "5d", "5m")  # must not raise
+
+    assert source("AAA", "5d", "5m") == ["fallback"]

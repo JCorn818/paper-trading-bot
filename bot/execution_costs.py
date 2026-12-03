@@ -37,8 +37,23 @@ class CostModel:
         if self.slippage_bps >= 10_000:
             raise ValueError("slippage_bps must be below 10,000")
 
-    def fill_price(self, side: str, price: float) -> float:
-        """Return the simulated fill price for a BUY or SELL."""
+    def fill_price(
+        self,
+        side: str,
+        price: float,
+        slippage_bps: float | None = None,
+    ) -> float:
+        """Return the simulated fill price for a BUY or SELL.
+
+        slippage_bps overrides the model's default for this one order, which
+        lets thinly traded stocks be charged more than liquid ones.
+        """
+        if slippage_bps is not None:
+            _check_non_negative("slippage_bps", slippage_bps)
+
+            if slippage_bps >= 10_000:
+                raise ValueError("slippage_bps must be below 10,000")
+
         cleaned_side = side.strip().upper()
 
         if cleaned_side not in {"BUY", "SELL"}:
@@ -52,7 +67,8 @@ class CostModel:
         ):
             raise ValueError("Price must be a positive finite number")
 
-        slippage = price * self.slippage_bps / 10_000
+        applied_bps = self.slippage_bps if slippage_bps is None else slippage_bps
+        slippage = price * applied_bps / 10_000
 
         if cleaned_side == "BUY":
             return round(price + slippage, 6)

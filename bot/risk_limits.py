@@ -37,7 +37,7 @@ class RiskLimits:
     max_open_positions: int = 5
     min_cash_reserve_pct: float = 0.20  # of equity kept in cash
     max_daily_loss_pct: float = 0.03  # stop new buys after this daily drop
-    max_trades_per_day: int = 20
+    max_trades_per_day: int | None = 20  # None = unlimited
     stop_loss_pct: float = 0.07  # sell when down this much from cost
     take_profit_pct: float | None = 0.15  # sell when up this much; None = off
 
@@ -62,11 +62,19 @@ class RiskLimits:
         ):
             raise ValueError("min_cash_reserve_pct must be from 0 up to (not including) 1")
 
-        for name in ("max_open_positions", "max_trades_per_day"):
-            value = getattr(self, name)
+        if (
+            isinstance(self.max_open_positions, bool)
+            or not isinstance(self.max_open_positions, int)
+            or self.max_open_positions < 1
+        ):
+            raise ValueError("max_open_positions must be an integer of at least 1")
 
-            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-                raise ValueError(f"{name} must be an integer of at least 1")
+        if self.max_trades_per_day is not None and (
+            isinstance(self.max_trades_per_day, bool)
+            or not isinstance(self.max_trades_per_day, int)
+            or self.max_trades_per_day < 1
+        ):
+            raise ValueError("max_trades_per_day must be an integer of at least 1, or None for unlimited")
 
         if self.take_profit_pct is not None:
             if (
@@ -106,6 +114,7 @@ class RiskEngine:
         price: float,
         equity: float,
         today: date,
+        slippage_bps: float | None = None,
     ) -> RiskDecision:
         """Return the largest buy that fits every limit, or a rejection."""
         sym = symbol.strip().upper()
@@ -122,7 +131,10 @@ class RiskEngine:
                 False, 0, "Daily loss limit reached; no new buys today"
             )
 
-        if account.trades_on(today) >= limits.max_trades_per_day:
+        if (
+            limits.max_trades_per_day is not None
+            and account.trades_on(today) >= limits.max_trades_per_day
+        ):
             return RiskDecision(False, 0, "Daily trade-count limit reached")
 
         held = account.positions.get(sym)
@@ -133,7 +145,7 @@ class RiskEngine:
             )
 
         costs = account.cost_model
-        fill = costs.fill_price("BUY", price)
+        fill = costs.fill_price("BUY", price, slippage_bps)
         unit_cost = fill + costs.commission_per_share
         held_value = held.shares * price if held else 0.0
         reserve = limits.min_cash_reserve_pct * equity

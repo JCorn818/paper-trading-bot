@@ -140,12 +140,13 @@ class PaperAccount:
         price: float,
         timestamp: datetime | str | None = None,
         reason: str = "",
+        slippage_bps: float | None = None,
     ) -> AccountTrade:
         sym = _clean_symbol(symbol)
         _check_shares(shares)
         _check_price(price)
 
-        fill = self.cost_model.fill_price("BUY", price)
+        fill = self.cost_model.fill_price("BUY", price, slippage_bps)
         commission = self.cost_model.commission(shares)
         total = round(fill * shares + commission, 8)
 
@@ -197,6 +198,7 @@ class PaperAccount:
         price: float,
         timestamp: datetime | str | None = None,
         reason: str = "",
+        slippage_bps: float | None = None,
     ) -> AccountTrade:
         sym = _clean_symbol(symbol)
         _check_shares(shares)
@@ -210,7 +212,7 @@ class PaperAccount:
                 f"Not enough shares of {sym}: tried to sell {shares}, hold {held}"
             )
 
-        fill = self.cost_model.fill_price("SELL", price)
+        fill = self.cost_model.fill_price("SELL", price, slippage_bps)
         commission = self.cost_model.commission(shares)
         proceeds = round(fill * shares - commission, 8)
         realized = round(proceeds - position.avg_cost * shares, 8)

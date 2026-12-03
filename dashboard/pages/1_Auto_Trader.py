@@ -22,10 +22,17 @@ from bot.account_display import (
     trades_frame,
 )
 from bot.auto_trader import AutoTrader, AutoTraderConfig, select_candidates
-from bot.candle_source import SUPPORTED_AUTO_INTERVALS
+from bot.candle_source import (
+    SUPPORTED_AUTO_INTERVALS,
+    BatchCandleSource,
+    get_candles_batch,
+)
 from bot.execution_costs import CostModel
+from bot.instance_lock import lock_holder
+from bot.market_screener import ScreenerCache, ScreenerConfig
 from bot.risk_limits import RiskLimits
 from bot.strategy_adapters import STRATEGIES
+from bot.symbol_directory import load_symbols
 from bot.trading_account import (
     AccountFileError,
     PaperAccount,
@@ -34,6 +41,10 @@ from bot.trading_account import (
 from config.universes import get_universe, list_universes
 
 ACCOUNT_PATH = ROOT / "data" / "paper_account.json"
+LOCK_PATH = ROOT / "data" / "auto_trader.lock"
+SYMBOL_CACHE_PATH = ROOT / "data" / "symbols.json"
+PRESET = "Preset stock group"
+WHOLE_MARKET = "Whole US market (screener)"
 
 st.set_page_config(page_title="Auto Trader", page_icon="🤖", layout="wide")
 
@@ -82,26 +93,61 @@ except AccountFileError as exc:
 
 
 # =========================================================
+# IS THE DAY-TRADING RUNNER ALREADY RUNNING?
+# =========================================================
+
+runner = lock_holder(LOCK_PATH)
+read_only = runner is not None
+
+if read_only:
+    st.info(
+        f"The constant day-trading runner (process {runner['pid']}) is running "
+        "on this account, so this page is read-only and refreshes every 15 "
+        "seconds. Stop the runner to change settings or run cycles here."
+    )
+
+
+# =========================================================
 # SETTINGS
 # =========================================================
 
 with st.expander("⚙️ Strategy, universe and costs", expanded=True):
     c1, c2, c3 = st.columns(3)
 
+    scan_source = c1.radio(
+        "What to scan",
+        [PRESET, WHOLE_MARKET],
+        index=0,
+        key="auto_scan_source",
+        help="The whole-market screener looks at every US-listed stock (about 5,000) "
+        "for names rising on unusually heavy volume. The first scan takes a few minutes.",
+    )
     universe_name = c1.selectbox(
-        "Stock universe",
+        "Stock group",
         list_universes(),
         format_func=lambda name: name.replace("_", " ").title(),
         key="auto_universe",
+        disabled=scan_source != PRESET,
     )
     top_n = c1.number_input(
-        "Top momentum stocks to consider",
+        "Top stocks to consider",
         min_value=1,
-        max_value=20,
-        value=5,
+        max_value=50,
+        value=5 if scan_source == PRESET else 15,
         step=1,
-        key="auto_top_n",
-        help="The scanner ranks the universe; only the strongest are eligible for new buys.",
+        key=f"auto_top_n_{scan_source}",
+        help="Only the strongest are eligible for new buys.",
+    )
+    screener_min_price = c1.number_input(
+        "Whole market: minimum price ($)", min_value=0.5, max_value=1000.0,
+        value=1.0, step=0.5, key="auto_scr_price",
+        disabled=scan_source != WHOLE_MARKET,
+    )
+    screener_min_volume = c1.number_input(
+        "Whole market: minimum average daily shares", min_value=10_000, max_value=50_000_000,
+        value=300_000, step=50_000, key="auto_scr_volume",
+        disabled=scan_source != WHOLE_MARKET,
+        help="Keeps out stocks too thinly traded to buy and sell realistically.",
     )
     extra_symbols = c1.text_input(
         "Extra symbols (optional)",
@@ -166,9 +212,12 @@ with st.expander("🛡️ Risk limits"):
         "Stop buying after a daily loss of (%)", min_value=0.5, max_value=100.0,
         value=3.0, step=0.5, key="auto_daily_loss",
     )
+    unlimited_trades = r3.checkbox(
+        "Unlimited trades per day", value=False, key="auto_unlimited",
+    )
     max_trades_day = r3.number_input(
-        "Max trades per day", min_value=1, max_value=500,
-        value=20, step=1, key="auto_max_trades",
+        "Max trades per day", min_value=1, max_value=100_000,
+        value=20, step=1, key="auto_max_trades", disabled=unlimited_trades,
     )
     stop_loss_pct = r4.number_input(
         "Stop-loss (% below cost)", min_value=0.5, max_value=99.0,
@@ -177,6 +226,15 @@ with st.expander("🛡️ Risk limits"):
     take_profit_pct = r4.number_input(
         "Take-profit (% above cost, 0 = off)", min_value=0.0, max_value=500.0,
         value=15.0, step=1.0, key="auto_take",
+    )
+    flatten_minutes = r4.number_input(
+        "Close everything this many minutes before the close (0 = off)",
+        min_value=0, max_value=120, value=0, step=5, key="auto_flatten",
+        help="Day trading: sells all positions near 4:00 pm ET and stops new buys.",
+    )
+    cooldown_minutes = r4.number_input(
+        "Wait this many minutes before re-buying a stock just sold",
+        min_value=0.0, max_value=240.0, value=0.0, step=5.0, key="auto_cooldown",
     )
 
 with st.expander("🧠 AI second opinion (optional)"):
@@ -225,7 +283,7 @@ def build_settings():
         max_open_positions=int(max_open),
         min_cash_reserve_pct=float(cash_reserve_pct) / 100,
         max_daily_loss_pct=float(daily_loss_pct) / 100,
-        max_trades_per_day=int(max_trades_day),
+        max_trades_per_day=None if unlimited_trades else int(max_trades_day),
         stop_loss_pct=float(stop_loss_pct) / 100,
         take_profit_pct=(float(take_profit_pct) / 100) if take_profit_pct > 0 else None,
     )
@@ -241,6 +299,8 @@ def build_settings():
         use_ai=bool(use_ai),
         ai_min_confidence=float(ai_confidence),
         ai_fail_open=bool(ai_fail_open),
+        flatten_minutes_before_close=int(flatten_minutes) or None,
+        reentry_cooldown_minutes=float(cooldown_minutes),
     )
     return limits, costs, config
 
@@ -256,10 +316,36 @@ except ValueError as exc:
 # RUN CONTROLS
 # =========================================================
 
-def candidate_symbols() -> list[str]:
-    picks = select_candidates(universe_name, int(top_n))
+@st.cache_resource
+def get_batch_source() -> BatchCandleSource:
+    return BatchCandleSource()
+
+
+@st.cache_resource
+def get_screener(min_price: float, min_volume: float) -> ScreenerCache:
+    config = ScreenerConfig(min_price=min_price, min_avg_volume=min_volume)
+
+    def symbols() -> list[str]:
+        return [item.symbol for item in load_symbols(SYMBOL_CACHE_PATH)]
+
+    return ScreenerCache(config, symbols, get_candles_batch)
+
+
+def candidate_symbols():
+    """Return (symbols to watch, candle fetcher, slippage lookup)."""
     extras = [s.strip().upper() for s in extra_symbols.split(",") if s.strip()]
-    return list(dict.fromkeys(picks + extras))
+
+    if scan_source == WHOLE_MARKET:
+        screener = get_screener(float(screener_min_price), float(screener_min_volume))
+        picks = screener.candidates(int(top_n))
+        return (
+            list(dict.fromkeys(picks + extras)),
+            get_batch_source(),
+            screener.slippage_for,
+        )
+
+    picks = select_candidates(universe_name, int(top_n))
+    return list(dict.fromkeys(picks + extras)), None, None
 
 
 def run_one_cycle():
@@ -269,10 +355,22 @@ def run_one_cycle():
     account.cost_model = costs
 
     try:
-        with st.spinner("Scanning and checking for signals..."):
-            candidates = candidate_symbols()
+        message = (
+            "Scanning the whole market (the first scan takes a few minutes)..."
+            if scan_source == WHOLE_MARKET
+            else "Scanning and checking for signals..."
+        )
+
+        with st.spinner(message):
+            candidates, fetcher, slippage_fn = candidate_symbols()
+            options = {"candle_fetcher": fetcher} if fetcher is not None else {}
             trader = AutoTrader(
-                account, limits=limits, config=config, store_path=ACCOUNT_PATH
+                account,
+                limits=limits,
+                config=config,
+                store_path=ACCOUNT_PATH,
+                slippage_fn=slippage_fn,
+                **options,
             )
             report = trader.run_cycle(candidates)
     except Exception as exc:
@@ -285,26 +383,32 @@ def run_one_cycle():
     }
 
 
-b1, b2, b3 = st.columns([1, 1, 2])
-run_clicked = b1.button("▶ Run one cycle now", type="primary", use_container_width=True)
-auto_on = b2.checkbox(
-    "Run automatically while this page is open",
-    value=False,
-    key="auto_run_enabled",
-)
-refresh_seconds = b3.selectbox(
-    "Run every",
-    [60, 300, 900, 1800, 3600],
-    index=1,
-    format_func=lambda s: f"{s // 60} minute(s)",
-    key="auto_run_every",
-)
+if read_only:
+    run_clicked = False
+    auto_on = False
+    refresh_seconds = 15
+else:
+    b1, b2, b3 = st.columns([1, 1, 2])
+    run_clicked = b1.button("▶ Run one cycle now", type="primary", use_container_width=True)
+    auto_on = b2.checkbox(
+        "Run automatically while this page is open",
+        value=False,
+        key="auto_run_enabled",
+    )
+    refresh_seconds = b3.selectbox(
+        "Run every",
+        [30, 60, 300, 900, 1800, 3600],
+        index=1,
+        format_func=lambda s: f"{s} seconds" if s < 60 else f"{s // 60} minute(s)",
+        key="auto_run_every",
+    )
 
-st.warning(
-    "Automatic mode only runs while this page stays open in a browser tab. "
-    "Strategies trade on finished candles, so with daily candles expect at "
-    "most one decision per stock per day."
-)
+    st.warning(
+        "Automatic mode only runs while this page stays open in a browser tab. "
+        "For constant day trading that keeps going on its own, run "
+        "`python -m bot.day_trader` in a terminal instead (this page will then "
+        "show its progress)."
+    )
 
 if run_clicked:
     run_one_cycle()
@@ -314,9 +418,9 @@ if run_clicked:
 # LIVE VIEW
 # =========================================================
 
-@st.fragment(run_every=refresh_seconds if auto_on else None)
+@st.fragment(run_every=refresh_seconds if (auto_on or read_only) else None)
 def live_view():
-    if auto_on:
+    if auto_on and not read_only:
         run_one_cycle()
 
     account = load_account()
@@ -339,7 +443,9 @@ def live_view():
 
     stored = st.session_state.get("auto_report")
 
-    if stored is not None:
+    if read_only:
+        st.caption("Read-only: the runner is trading. Recent trades appear below.")
+    elif stored is not None:
         report = stored["report"]
 
         if report.halted_reason:
@@ -363,7 +469,7 @@ def live_view():
             with st.expander(f"Data problems ({len(report.errors)})"):
                 for symbol, message in report.errors.items():
                     st.write(f"**{symbol}**: {message}")
-    else:
+    elif not read_only:
         st.info("Click “Run one cycle now” to scan and trade.")
 
     st.subheader("Equity over time")
@@ -414,7 +520,7 @@ with st.expander("⚠️ Reset the paper account"):
         key="confirm_reset",
     )
 
-    if st.button("Erase and start over", disabled=not confirm_reset):
+    if st.button("Erase and start over", disabled=(not confirm_reset) or read_only):
         account = load_account()
         account.reset(float(reset_cash))
         account.save(ACCOUNT_PATH)

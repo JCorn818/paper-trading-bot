@@ -46,3 +46,14 @@ def test_round_trip_through_dict():
     costs = CostModel(1.0, 0.005, 7.5)
 
     assert CostModel.from_dict(costs.to_dict()) == costs
+
+
+def test_per_order_slippage_overrides_the_default():
+    costs = CostModel(slippage_bps=5)
+
+    assert costs.fill_price("BUY", 100.0, slippage_bps=100) == pytest.approx(101.0)
+    assert costs.fill_price("SELL", 100.0, slippage_bps=100) == pytest.approx(99.0)
+    assert costs.fill_price("BUY", 100.0) == pytest.approx(100.05)
+
+    with pytest.raises(ValueError):
+        costs.fill_price("BUY", 100.0, slippage_bps=-1)

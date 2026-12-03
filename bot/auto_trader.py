@@ -14,11 +14,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from bot.ai_analysis import ClaudeAnalyst, build_snapshot, review_buy
 from bot.candle_source import drop_incomplete, get_candles
+from bot.market_hours import in_flatten_window
 from bot.risk_limits import RiskEngine, RiskLimits
 from bot.strategy_adapters import get_strategy
 from bot.trading_account import (
@@ -37,6 +38,9 @@ class AutoTraderConfig:
     use_ai: bool = False
     ai_min_confidence: float = 0.6
     ai_fail_open: bool = False
+    # Day-trading options. None / 0 means off.
+    flatten_minutes_before_close: int | None = None  # sell everything, stop buying
+    reentry_cooldown_minutes: float = 0.0  # wait after selling a symbol before re-buying it
 
 
 @dataclass(frozen=True)
@@ -58,6 +62,7 @@ class CycleReport:
     equity: float = 0.0
     cash: float = 0.0
     halted_reason: str | None = None
+    closing_window: bool = False
 
     @property
     def trades_made(self) -> int:
@@ -117,6 +122,7 @@ class AutoTrader:
         analyst: ClaudeAnalyst | None = None,
         store_path: str | Path | None = None,
         now_fn: Callable[[], datetime] = utc_now,
+        slippage_fn: Callable[[str], float | None] | None = None,
     ):
         self.account = account
         self.risk = RiskEngine(limits)
@@ -126,6 +132,7 @@ class AutoTrader:
         self.analyst = analyst
         self.store_path = Path(store_path) if store_path else None
         self.now_fn = now_fn
+        self.slippage_fn = slippage_fn
 
         if self.config.use_ai and self.analyst is None:
             self.analyst = ClaudeAnalyst()
@@ -142,6 +149,14 @@ class AutoTrader:
         report = CycleReport(timestamp=now.isoformat())
         raw: dict[str, list] = {}
         complete: dict[str, list] = {}
+
+        prefetch = getattr(self.candle_fetcher, "prefetch", None)
+
+        if callable(prefetch):
+            try:
+                prefetch(tracked, self.config.period, self.config.interval)
+            except Exception:
+                pass  # per-symbol fetching below is the fallback
 
         for symbol in tracked:
             try:
@@ -185,6 +200,25 @@ class AutoTrader:
             )
             exited.add(exit_signal.symbol)
 
+        minutes = self.config.flatten_minutes_before_close
+        report.closing_window = bool(minutes) and in_flatten_window(now, minutes)
+
+        if report.closing_window:
+            for symbol in list(account.positions):
+                if symbol in exited or symbol not in prices:
+                    continue
+
+                report.actions.append(
+                    self._sell(
+                        symbol,
+                        prices[symbol],
+                        now,
+                        signal="FLATTEN",
+                        reason=f"Closing all positions before the close ({minutes} min)",
+                    )
+                )
+                exited.add(symbol)
+
         for symbol in tracked:
             if symbol in exited or symbol in report.errors:
                 continue
@@ -197,7 +231,12 @@ class AutoTrader:
                     now,
                     today,
                     prices,
-                    allow_entry=symbol in wanted,
+                    entry_block=(
+                        "Closing window: no new positions"
+                        if report.closing_window
+                        else None if symbol in wanted
+                        else "Not on the current watch list"
+                    ),
                 )
             )
 
@@ -219,7 +258,7 @@ class AutoTrader:
         now: datetime,
         today,
         prices: dict[str, float],
-        allow_entry: bool,
+        entry_block: str | None,
     ) -> SymbolAction:
         account = self.account
         spec = self.strategy
@@ -261,10 +300,9 @@ class AutoTrader:
                     symbol, "HOLD", "BUY", "Buy signal but already holding",
                     price=price,
                 )
-            elif not allow_entry:
+            elif entry_block is not None:
                 action = SymbolAction(
-                    symbol, "HOLD", "BUY", "Not on the current watch list",
-                    price=price,
+                    symbol, "HOLD", "BUY", entry_block, price=price,
                 )
             else:
                 action, mark_processed = self._buy(
@@ -292,8 +330,21 @@ class AutoTrader:
         decision,
     ) -> tuple[SymbolAction, bool]:
         account = self.account
+        slippage = self._slippage(symbol)
+
+        if self._cooling_down(symbol, now):
+            return (
+                SymbolAction(
+                    symbol, "SKIP", "BUY",
+                    "Cooling down after a recent sale of this stock",
+                    price=price,
+                ),
+                True,
+            )
+
         sizing = self.risk.size_buy(
-            account, symbol, price, account.equity(prices), today
+            account, symbol, price, account.equity(prices), today,
+            slippage_bps=slippage,
         )
 
         if not sizing.approved:
@@ -326,7 +377,8 @@ class AutoTrader:
 
         try:
             trade = account.buy(
-                symbol, sizing.shares, price, timestamp=now, reason=decision.reason
+                symbol, sizing.shares, price, timestamp=now,
+                reason=decision.reason, slippage_bps=slippage,
             )
         except ValueError as exc:
             return (
@@ -351,12 +403,42 @@ class AutoTrader:
 
         try:
             trade = self.account.sell(
-                symbol, check.shares, price, timestamp=now, reason=f"{signal}: {reason}"
+                symbol, check.shares, price, timestamp=now,
+                reason=f"{signal}: {reason}", slippage_bps=self._slippage(symbol),
             )
         except ValueError as exc:
             return SymbolAction(symbol, "SKIP", signal, str(exc), price=price)
 
         return self._trade_action(trade, signal, reason)
+
+    def _slippage(self, symbol: str) -> float | None:
+        if self.slippage_fn is None:
+            return None
+
+        try:
+            return self.slippage_fn(symbol)
+        except Exception:
+            return None
+
+    def _cooling_down(self, symbol: str, now: datetime) -> bool:
+        minutes = self.config.reentry_cooldown_minutes
+
+        if minutes <= 0:
+            return False
+
+        for trade in reversed(self.account.trades):
+            if trade.symbol == symbol and trade.side == "SELL":
+                try:
+                    sold_at = datetime.fromisoformat(trade.timestamp)
+                except ValueError:
+                    return False
+
+                if sold_at.tzinfo is None:
+                    sold_at = sold_at.replace(tzinfo=now.tzinfo)
+
+                return now - sold_at < timedelta(minutes=minutes)
+
+        return False
 
     @staticmethod
     def _trade_action(
