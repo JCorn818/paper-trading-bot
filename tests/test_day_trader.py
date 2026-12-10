@@ -168,3 +168,77 @@ def test_invalid_settings_and_corrupt_account_return_errors(tmp_path):
 
     assert main(["--account", str(bad)], out=output.append, max_cycles=0) == 1
     assert "Cannot read" in output[0]
+
+
+# ---------------------- side-by-side experiment mode ----------------------
+
+import bot.day_trader as day_trader_module
+from bot.trading_account import PaperAccount as _PaperAccount
+
+
+def run_experiment(tmp_path, *extra, cycles=3, start=None):
+    start = start or datetime(2026, 12, 1, 11, 0, tzinfo=NY)
+    clock = Clock(start)
+    output = []
+    original = day_trader_module.EXPERIMENTS_DIR
+    day_trader_module.EXPERIMENTS_DIR = tmp_path / "experiments"
+
+    try:
+        code = main(
+            ["--flatten-minutes", "0", *extra],
+            now_fn=clock,
+            sleep_fn=clock.sleep,
+            out=output.append,
+            symbols_provider=lambda: ["AAA", "BBB", "CCC", "SPY"],
+            batch_downloader=make_downloader(start),
+            max_cycles=cycles,
+        )
+    finally:
+        day_trader_module.EXPERIMENTS_DIR = original
+
+    return code, output
+
+
+def test_compare_cap_runs_two_accounts_on_the_same_data(tmp_path):
+    code, output = run_experiment(tmp_path, "--compare-cap", "1")
+    folder = tmp_path / "experiments" / "cap"
+    unlimited = _PaperAccount.load(folder / "unlimited.json")
+    capped = _PaperAccount.load(folder / "capped.json")
+
+    assert code == 0
+    assert any("Side-by-side experiment started" in line for line in output)
+    assert any("<Unlimited trades>" in line for line in output)
+    assert any("<Capped at 1 trades/day>" in line for line in output)
+    assert len(unlimited.trades) > len(capped.trades) >= 1
+    assert (folder / "meta.json").exists()
+    assert not (folder / "runner.lock").exists()  # released on exit
+
+
+def test_compare_strategies_creates_one_account_per_strategy(tmp_path):
+    code, output = run_experiment(tmp_path, "--compare-strategies", cycles=2)
+    folder = tmp_path / "experiments" / "strategies"
+
+    assert code == 0
+    assert {p.stem for p in folder.glob("*.json")} == {"meta", "ma-crossover", "breakout", "candlestick"}
+
+
+def test_experiment_modes_are_mutually_exclusive():
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["--compare-cap", "5", "--compare-strategies"])
+
+
+def test_invalid_cap_is_reported(tmp_path):
+    code, output = run_experiment(tmp_path, "--compare-cap", "0", cycles=1)
+
+    assert code == 1
+    assert "Invalid setting" in output[0]
+
+
+def test_corrupt_experiment_account_is_reported(tmp_path):
+    folder = tmp_path / "experiments" / "cap"
+    folder.mkdir(parents=True)
+    (folder / "capped.json").write_text("nope")
+    code, output = run_experiment(tmp_path, "--compare-cap", "5", cycles=1)
+
+    assert code == 1
+    assert "Cannot read the saved accounts" in output[0]

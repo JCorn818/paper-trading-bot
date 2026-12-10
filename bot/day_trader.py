@@ -28,6 +28,11 @@ import time
 from bot.auto_trader import AutoTrader, AutoTraderConfig, CycleReport
 from bot.candle_source import BatchCandleSource, get_candles_batch
 from bot.execution_costs import CostModel
+from bot.experiment import (
+    Experiment,
+    cap_comparison_arms,
+    strategy_comparison_arms,
+)
 from bot.instance_lock import InstanceLock, LockHeldError
 from bot.market_hours import is_market_open, seconds_until_open
 from bot.market_screener import ScreenerCache, ScreenerConfig
@@ -40,6 +45,16 @@ DATA_DIR = Path("data")
 DEFAULT_ACCOUNT_PATH = DATA_DIR / "paper_account.json"
 LOCK_PATH = DATA_DIR / "auto_trader.lock"
 SYMBOL_CACHE_PATH = DATA_DIR / "symbols.json"
+EXPERIMENTS_DIR = DATA_DIR / "experiments"
+
+
+def experiment_dir(mode: str) -> Path:
+    """Where a side-by-side experiment keeps its accounts ('cap' or 'strategies')."""
+    return EXPERIMENTS_DIR / mode
+
+
+def experiment_lock_path(mode: str) -> Path:
+    return experiment_dir(mode) / "runner.lock"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -79,6 +94,12 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--commission-per-trade", type=float, default=0.0)
     c.add_argument("--commission-per-share", type=float, default=0.0)
     c.add_argument("--base-slippage-bps", type=float, default=5.0, help="used when the screener has no estimate")
+
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--compare-cap", type=int, metavar="N", default=None,
+                      help="run TWO accounts side by side on identical data: unlimited trades vs capped at N per day")
+    mode.add_argument("--compare-strategies", action="store_true",
+                      help="run one account per strategy side by side on identical data")
 
     p.add_argument("--ai", action="store_true", help="let Claude veto bearish buys (needs ANTHROPIC_API_KEY; costs money per call)")
     p.add_argument("--ignore-hours", action="store_true", help="run even when the market is closed (testing only)")
@@ -123,6 +144,16 @@ def format_cycle(report: CycleReport) -> str:
     return "\n".join(lines)
 
 
+def format_experiment(experiment, reports) -> str:
+    blocks = []
+
+    for arm in experiment.arms:
+        text = format_cycle(reports[arm.name]).replace("\n", "\n    ")
+        blocks.append(f"  <{arm.label}>\n  {text}")
+
+    return "\n".join(blocks)
+
+
 def run(
     args,
     *,
@@ -134,8 +165,13 @@ def run(
     analyst=None,
     max_cycles: int | None = None,
 ) -> int:
+    experiment_mode = (
+        "cap" if args.compare_cap is not None
+        else "strategies" if args.compare_strategies
+        else None
+    )
+
     try:
-        account = PaperAccount.load_or_create(args.account, args.starting_cash)
         limits = build_limits(args)
         screener_config = ScreenerConfig(
             min_price=args.min_price,
@@ -146,11 +182,24 @@ def run(
             include_etfs=args.include_etfs,
             refresh_seconds=args.scan_minutes * 60,
         )
-        account.cost_model = CostModel(
+        cost_model = CostModel(
             commission_per_trade=args.commission_per_trade,
             commission_per_share=args.commission_per_share,
             slippage_bps=args.base_slippage_bps,
         )
+        config = AutoTraderConfig(
+            strategy=args.strategy,
+            interval=args.interval,
+            period=args.period,
+            use_ai=args.ai,
+            flatten_minutes_before_close=args.flatten_minutes or None,
+            reentry_cooldown_minutes=args.cooldown_minutes,
+        )
+        account = None
+
+        if experiment_mode is None:
+            account = PaperAccount.load_or_create(args.account, args.starting_cash)
+            account.cost_model = cost_model
     except AccountFileError as exc:
         out(f"Cannot read {args.account}: {exc}")
         return 1
@@ -163,10 +212,14 @@ def run(
             listed = load_symbols(SYMBOL_CACHE_PATH, include_etfs=args.include_etfs)
             return [item.symbol for item in listed]
 
-    lock = InstanceLock(
-        LOCK_PATH if args.account == DEFAULT_ACCOUNT_PATH
-        else args.account.with_suffix(".lock")
-    )
+    if experiment_mode is not None:
+        lock_path = experiment_lock_path(experiment_mode)
+    elif args.account == DEFAULT_ACCOUNT_PATH:
+        lock_path = LOCK_PATH
+    else:
+        lock_path = args.account.with_suffix(".lock")
+
+    lock = InstanceLock(lock_path)
 
     def fetch_many(symbols, period, interval):
         lock.beat(now_fn())  # a long market scan must not look like a crash
@@ -174,35 +227,63 @@ def run(
 
     screener = ScreenerCache(screener_config, symbols_provider, fetch_many, now_fn)
     candle_source = BatchCandleSource(downloader=batch_downloader)
-    trader = AutoTrader(
-        account,
-        limits=limits,
-        config=AutoTraderConfig(
-            strategy=args.strategy,
-            interval=args.interval,
-            period=args.period,
-            use_ai=args.ai,
-            flatten_minutes_before_close=args.flatten_minutes or None,
-            reentry_cooldown_minutes=args.cooldown_minutes,
-        ),
-        candle_fetcher=candle_source,
-        analyst=analyst,
-        store_path=args.account,
-        now_fn=now_fn,
-        slippage_fn=screener.slippage_for,
-    )
+    trader = None
+    experiment = None
+
+    try:
+        if experiment_mode is None:
+            trader = AutoTrader(
+                account,
+                limits=limits,
+                config=config,
+                candle_fetcher=candle_source,
+                analyst=analyst,
+                store_path=args.account,
+                now_fn=now_fn,
+                slippage_fn=screener.slippage_for,
+            )
+        else:
+            arms = (
+                cap_comparison_arms(limits, config, args.compare_cap)
+                if experiment_mode == "cap"
+                else strategy_comparison_arms(limits, config)
+            )
+            experiment = Experiment(
+                experiment_dir(experiment_mode),
+                arms,
+                starting_cash=args.starting_cash,
+                cost_model=cost_model,
+                candle_source=candle_source,
+                slippage_fn=screener.slippage_for,
+                now_fn=now_fn,
+            )
+    except AccountFileError as exc:
+        out(f"Cannot read the saved accounts: {exc}")
+        return 1
+    except ValueError as exc:
+        out(f"Invalid setting: {exc}")
+        return 1
+
     try:
         lock.acquire(now_fn())
     except LockHeldError as exc:
         out(str(exc))
         return 1
 
-    out(
-        f"Day trader started: strategy={args.strategy}, {args.interval} candles, "
-        f"every {args.cycle_seconds}s, trades/day="
-        f"{'unlimited' if args.max_trades_per_day is None else args.max_trades_per_day}. "
-        "Paper money only. Press Ctrl+C to stop."
-    )
+    if experiment is None:
+        out(
+            f"Day trader started: strategy={args.strategy}, {args.interval} candles, "
+            f"every {args.cycle_seconds}s, trades/day="
+            f"{'unlimited' if args.max_trades_per_day is None else args.max_trades_per_day}. "
+            "Paper money only. Press Ctrl+C to stop."
+        )
+    else:
+        names = ", ".join(arm.label for arm in experiment.arms)
+        out(
+            f"Side-by-side experiment started ({names}); {args.interval} candles, "
+            f"every {args.cycle_seconds}s. All accounts see identical data. "
+            "Paper money only. Press Ctrl+C to stop."
+        )
 
     cycles = 0
     errors_in_a_row = 0
@@ -227,8 +308,10 @@ def run(
                             f"{len(rep.results)} passed the filters."
                         )
 
-                    report = trader.run_cycle(candidates)
-                    out(format_cycle(report))
+                    if experiment is None:
+                        out(format_cycle(trader.run_cycle(candidates)))
+                    else:
+                        out(format_experiment(experiment, experiment.run_cycle(candidates)))
                     errors_in_a_row = 0
                 except Exception as exc:
                     errors_in_a_row += 1
