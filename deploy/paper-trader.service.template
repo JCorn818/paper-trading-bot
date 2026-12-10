@@ -1,0 +1,23 @@
+[Unit]
+Description=Paper day trader (simulated trades only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__APP_DIR__
+EnvironmentFile=-__APP_DIR__/deploy/trader.env
+# $TRADER_ARGS (no braces) is split into separate options by systemd.
+ExecStart=__APP_DIR__/.venv/bin/python -u -m bot.day_trader $TRADER_ARGS
+# If it crashes or the machine reboots, start it again after 30 seconds.
+Restart=always
+RestartSec=30
+# Ask it to stop politely (Ctrl+C style) so it releases its lock file.
+KillSignal=SIGINT
+TimeoutStopSec=60
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

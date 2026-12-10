@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import os
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -117,7 +118,8 @@ def test_a_second_runner_on_the_same_account_is_refused(tmp_path):
     start = datetime(2026, 12, 1, 11, 0, tzinfo=NY)
     lock_path = tmp_path / "acct.lock"
     lock_path.write_text(
-        '{"pid": 999999, "started": "x", "beat": "%s"}' % start.astimezone(timezone.utc).isoformat()
+        '{"pid": %d, "started": "x", "beat": "%s"}'
+        % (os.getppid(), start.astimezone(timezone.utc).isoformat())
     )
     output = []
     code = main(

@@ -1,0 +1,19 @@
+[Unit]
+Description=Paper trader dashboard (viewable only from this machine)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__APP_DIR__
+# 127.0.0.1 means only this machine can open it. View it through an SSH tunnel
+# (see deploy/README.md). Do not change this to 0.0.0.0: the page has no password.
+ExecStart=__APP_DIR__/.venv/bin/streamlit run dashboard/app.py --server.address 127.0.0.1 --server.port 8501 --server.headless true --browser.gatherUsageStats false
+Restart=always
+RestartSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
