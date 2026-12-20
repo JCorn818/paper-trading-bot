@@ -60,3 +60,46 @@ def test_secrets_and_data_are_not_committed():
 
     assert "deploy/trader.env" in ignored
     assert "data/" in ignored
+
+
+# ----------------------------- Windows files -----------------------------
+
+WINDOWS = DEPLOY / "windows"
+
+
+def test_windows_default_settings_are_valid_trader_options():
+    text = (WINDOWS / "trader_args.example.txt").read_text().strip()
+
+    build_parser().parse_args(text.split())
+
+
+def test_windows_batch_file_runs_the_trader_and_logs():
+    text = (WINDOWS / "run_trader.bat").read_text()
+
+    assert "-m bot.day_trader %TRADER_ARGS%" in text
+    assert '--log-file "data\\logs\\day_trader.log"' in text
+    assert "goto loop" in text  # restarts itself
+    assert "trader_args.example.txt" in text
+
+
+def test_windows_dashboard_is_only_reachable_from_this_pc():
+    text = (WINDOWS / "open_dashboard.bat").read_text()
+
+    assert "--server.address 127.0.0.1" in text
+    assert "0.0.0.0" not in text
+
+
+def test_windows_installer_registers_a_logon_task_and_has_a_dry_run():
+    text = (WINDOWS / "install.ps1").read_text()
+
+    assert "Register-ScheduledTask" in text
+    assert "-AtLogOn" in text
+    assert "[switch]$DryRun" in text
+    assert "global:LASTEXITCODE" in text
+    assert (WINDOWS / "uninstall.ps1").exists() and (WINDOWS / "backup.ps1").exists()
+
+
+def test_windows_settings_file_is_not_committed():
+    ignored = (ROOT / ".gitignore").read_text().splitlines()
+
+    assert "deploy/windows/trader_args.txt" in ignored

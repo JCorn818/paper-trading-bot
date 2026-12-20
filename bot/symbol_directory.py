@@ -18,6 +18,8 @@ import re
 import tempfile
 import urllib.request
 
+from bot.fileutil import replace_file
+
 NASDAQ_URLS = (
     "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt",
     "http://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt",
@@ -152,7 +154,7 @@ def _write_cache(path: Path, symbols: list[ListedSymbol], fetched_at: datetime) 
         with handle:
             json.dump(payload, handle)
 
-        os.replace(handle.name, path)
+        replace_file(handle.name, path)
     except BaseException:
         try:
             os.unlink(handle.name)

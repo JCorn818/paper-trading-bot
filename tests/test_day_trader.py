@@ -244,3 +244,34 @@ def test_corrupt_experiment_account_is_reported(tmp_path):
 
     assert code == 1
     assert "Cannot read the saved accounts" in output[0]
+
+
+def test_log_file_receives_the_same_lines_and_is_created(tmp_path):
+    from bot.day_trader import make_file_logger
+
+    log = tmp_path / "logs" / "day_trader.log"
+    out = make_file_logger(log)
+    out("first line")
+    out("two\nlines")
+
+    text = log.read_text(encoding="utf-8")
+
+    assert "first line" in text and "two" in text and "lines" in text
+    assert len(text.splitlines()) == 3  # each line timestamped separately
+
+
+def test_log_file_option_is_wired_into_main(tmp_path):
+    log = tmp_path / "run.log"
+    start = datetime(2026, 12, 5, 11, 0, tzinfo=NY)  # Saturday: market closed
+    clock = Clock(start)
+    code = main(
+        ["--account", str(tmp_path / "a.json"), "--log-file", str(log)],
+        now_fn=clock,
+        sleep_fn=clock.sleep,
+        symbols_provider=lambda: ["AAA"],
+        batch_downloader=make_downloader(start),
+        max_cycles=1,
+    )
+
+    assert code == 0
+    assert "Market closed" in log.read_text(encoding="utf-8")

@@ -22,6 +22,7 @@ import tempfile
 
 from bot.auto_trader import AutoTrader, AutoTraderConfig, CycleReport
 from bot.execution_costs import CostModel
+from bot.fileutil import replace_file
 from bot.performance import Scorecard, scorecard
 from bot.risk_limits import RiskLimits
 from bot.strategy_adapters import list_strategies, get_strategy
@@ -145,7 +146,7 @@ def _write_json(path: Path, payload: dict) -> None:
         with handle:
             json.dump(payload, handle)
 
-        os.replace(handle.name, path)
+        replace_file(handle.name, path)
     except BaseException:
         try:
             os.unlink(handle.name)

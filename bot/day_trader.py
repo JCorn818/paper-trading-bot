@@ -21,6 +21,8 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable
 from datetime import datetime
+import logging
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import sys
 import time
@@ -103,6 +105,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p.add_argument("--ai", action="store_true", help="let Claude veto bearish buys (needs ANTHROPIC_API_KEY; costs money per call)")
     p.add_argument("--ignore-hours", action="store_true", help="run even when the market is closed (testing only)")
+    p.add_argument("--log-file", type=Path, default=None,
+                   help="also write everything it prints to this file (kept to about 15 MB in total)")
     return p
 
 
@@ -346,8 +350,34 @@ def run(
     return 0
 
 
+def make_file_logger(path: Path) -> Callable[[str], None]:
+    """A print-like function that also appends timestamped lines to a rotating log file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    logger = logging.getLogger(f"day_trader.{path}")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+
+    if not logger.handlers:
+        handler = RotatingFileHandler(path, maxBytes=5_000_000, backupCount=2, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+        logger.addHandler(handler)
+
+    def out(message: str) -> None:
+        print(message, flush=True)
+
+        for line in str(message).splitlines():
+            logger.info(line)
+
+    return out
+
+
 def main(argv=None, **kwargs) -> int:
-    return run(build_parser().parse_args(argv), **kwargs)
+    args = build_parser().parse_args(argv)
+
+    if args.log_file is not None and "out" not in kwargs:
+        kwargs["out"] = make_file_logger(args.log_file)
+
+    return run(args, **kwargs)
 
 
 if __name__ == "__main__":

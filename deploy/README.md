@@ -143,7 +143,11 @@ This removes the background services. Your `data/` folder is not touched.
 - Keep the machine's system updates on, and use SSH keys instead of a password if it is on the internet.
 - If you add an `ANTHROPIC_API_KEY` for the optional AI filter, it goes in `deploy/trader.env`. That file is private to your user (permissions 600) and ignored by git. The AI filter costs money per call and is off unless you add `--ai`.
 
-## No systemd? (Mac, Windows, or anything with bash)
+## Windows PC
+
+See `deploy/windows/README.md`. It has its own installer, which starts the trader at sign-in.
+
+## No systemd? (Mac, or anything with bash)
 
 ```
 tmux new -s trader
@@ -151,5 +155,5 @@ bash deploy/run_forever.sh --compare-cap 10
 ```
 
 Detach with Ctrl+B then D, and it keeps running. Reattach with
-`tmux attach -t trader`. On Windows use WSL. Unlike the service, this does not
+`tmux attach -t trader`. Unlike the service, this does not
 start by itself after a reboot.

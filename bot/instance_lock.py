@@ -13,6 +13,8 @@ import json
 import os
 from pathlib import Path
 
+from bot.fileutil import replace_file
+
 STALE_SECONDS = 600.0
 
 
@@ -27,11 +29,11 @@ def _now() -> datetime:
 def _pid_alive(pid: int) -> bool:
     """True if a process with this id exists on this machine.
 
-    Only checked on Linux and macOS. Elsewhere we cannot check safely, so we
-    assume it is alive and rely on the heartbeat going stale.
+    On any doubt this answers True (alive), so a wrong guess can only delay a
+    restart until the heartbeat goes stale; it never lets two runners overlap.
     """
-    if os.name != "posix":
-        return True
+    if os.name == "nt":
+        return _pid_alive_windows(pid)
 
     try:
         os.kill(pid, 0)  # signal 0 only tests that the process exists
@@ -43,6 +45,39 @@ def _pid_alive(pid: int) -> bool:
         return True
 
     return True
+
+
+def _pid_alive_windows(pid: int) -> bool:
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        ERROR_ACCESS_DENIED = 5
+
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+
+        if not handle:
+            return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+
+        try:
+            code = wintypes.DWORD()
+
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return True
+
+            return code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return True
 
 
 def lock_holder(
@@ -90,7 +125,7 @@ class InstanceLock:
             ),
             encoding="utf-8",
         )
-        os.replace(temp, self.path)
+        replace_file(temp, self.path)
 
     def acquire(self, now: datetime | None = None) -> None:
         moment = now or _now()

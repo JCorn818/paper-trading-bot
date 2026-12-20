@@ -17,6 +17,7 @@ import tempfile
 from zoneinfo import ZoneInfo
 
 from bot.execution_costs import CostModel
+from bot.fileutil import replace_file
 
 MARKET_TZ = ZoneInfo("America/New_York")
 SCHEMA_VERSION = 1
@@ -472,7 +473,7 @@ class PaperAccount:
                 handle.flush()
                 os.fsync(handle.fileno())
 
-            os.replace(handle.name, target)
+            replace_file(handle.name, target)
         except BaseException:
             try:
                 os.unlink(handle.name)
@@ -513,5 +514,5 @@ def back_up_corrupt_file(path: str | Path) -> Path:
     source = Path(path)
     stamp = utc_now().strftime("%Y%m%d%H%M%S")
     backup = source.with_name(f"{source.name}.corrupt-{stamp}")
-    os.replace(source, backup)
+    replace_file(source, backup)
     return backup

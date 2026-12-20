@@ -7,3 +7,4 @@ __pycache__/
 .ruff_cache/
 data/
 deploy/trader.env
+deploy/windows/trader_args.txt
