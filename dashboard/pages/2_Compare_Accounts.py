@@ -40,6 +40,7 @@ from bot.experiment import (
 from bot.instance_lock import lock_holder
 from bot.market_screener import ScreenerCache, ScreenerConfig
 from bot.risk_limits import RiskLimits
+from bot.scan_progress import ProgressBarReporter
 from bot.strategy_adapters import STRATEGIES
 from bot.symbol_directory import load_symbols
 from bot.trading_account import AccountFileError, utc_now
@@ -225,7 +226,14 @@ def pick_candidates():
     """Return (symbols to watch, slippage lookup)."""
     if scan_source == WHOLE_MARKET:
         screener = get_screener(float(min_price), float(min_volume))
-        return screener.candidates(int(top_n)), screener.slippage_for
+        reporter = ProgressBarReporter(st.progress)  # appears only if a scan actually runs
+
+        try:
+            picks = screener.candidates(int(top_n), progress=reporter)
+        finally:
+            reporter.clear()
+
+        return picks, screener.slippage_for
 
     return select_candidates(universe_name, int(top_n)), None
 

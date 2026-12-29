@@ -31,6 +31,7 @@ from bot.execution_costs import CostModel
 from bot.instance_lock import lock_holder
 from bot.market_screener import ScreenerCache, ScreenerConfig
 from bot.risk_limits import RiskLimits
+from bot.scan_progress import ProgressBarReporter
 from bot.strategy_adapters import STRATEGIES
 from bot.symbol_directory import load_symbols
 from bot.trading_account import (
@@ -337,7 +338,13 @@ def candidate_symbols():
 
     if scan_source == WHOLE_MARKET:
         screener = get_screener(float(screener_min_price), float(screener_min_volume))
-        picks = screener.candidates(int(top_n))
+        reporter = ProgressBarReporter(st.progress)  # appears only if a scan actually runs
+
+        try:
+            picks = screener.candidates(int(top_n), progress=reporter)
+        finally:
+            reporter.clear()
+
         return (
             list(dict.fromkeys(picks + extras)),
             get_batch_source(),

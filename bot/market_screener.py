@@ -15,9 +15,11 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 import math
+import threading
 
 from bot.candle_source import get_candles_batch
 from bot.market_hours import session_fraction
+from bot.scan_progress import ProgressCallback, ScanProgress, notify
 from bot.trading_account import utc_now
 
 
@@ -67,6 +69,39 @@ class ScreenReport:
     symbols_with_data: int = 0
     failed_batches: int = 0
     timestamp: str = ""
+
+
+@dataclass
+class ScanState:
+    """A scan that may be paused and continued.
+
+    The cache keeps one while a scan is running. If the scan is cancelled
+    part-way (for example a dashboard click cancels the run), the batches
+    already fetched are kept, so the next run continues instead of asking
+    Yahoo for them all again.
+    """
+
+    symbols: list[str]
+    batch_size: int
+    started: datetime
+    report: ScreenReport
+    next_batch: int = 0
+
+    @classmethod
+    def new(cls, symbols: list[str], batch_size: int, started: datetime) -> "ScanState":
+        report = ScreenReport(symbols_requested=len(symbols), timestamp=started.isoformat())
+        return cls(symbols=symbols, batch_size=batch_size, started=started, report=report)
+
+    @property
+    def batches_total(self) -> int:
+        return math.ceil(len(self.symbols) / self.batch_size)
+
+    def matches(self, symbols: list[str], batch_size: int) -> bool:
+        return self.symbols == symbols and self.batch_size == batch_size
+
+
+def _clean(symbols: Sequence[str]) -> list[str]:
+    return list(dict.fromkeys(s.strip().upper() for s in symbols if s.strip()))
 
 
 def estimate_slippage_bps(price: float, avg_dollar_volume: float) -> float:
@@ -151,34 +186,72 @@ def screen_symbols(
     config: ScreenerConfig | None = None,
     batch_fetcher: Callable = get_candles_batch,
     now: datetime | None = None,
+    progress: ProgressCallback | None = None,
+    state: ScanState | None = None,
 ) -> ScreenReport:
-    """Screen many symbols; returns the survivors ranked best-first."""
-    config = config or ScreenerConfig()
-    moment = now or utc_now()
-    cleaned = list(dict.fromkeys(s.strip().upper() for s in symbols if s.strip()))
-    report = ScreenReport(symbols_requested=len(cleaned), timestamp=moment.isoformat())
+    """Screen many symbols; returns the survivors ranked best-first.
 
-    for start in range(0, len(cleaned), config.batch_size):
-        chunk = cleaned[start:start + config.batch_size]
+    progress: optional callback that receives a ScanProgress before the first
+    batch and after every batch (failed ones included). Batches still run one
+    at a time, in order.
+    state: optional ScanState to continue and update (used by ScreenerCache).
+    """
+    config = config or ScreenerConfig()
+
+    if state is None:
+        moment = now or utc_now()
+        state = ScanState.new(_clean(symbols), config.batch_size, moment)
+
+    report = state.report
+    cleaned = state.symbols
+    moment = state.started
+    total_batches = state.batches_total
+    resumed = state.next_batch > 0
+
+    def snapshot() -> ScanProgress:
+        return ScanProgress(
+            batches_done=state.next_batch,
+            batches_total=total_batches,
+            symbols_done=min(state.next_batch * state.batch_size, len(cleaned)),
+            symbols_total=len(cleaned),
+            symbols_with_data=report.symbols_with_data,
+            failed_batches=report.failed_batches,
+            resumed=resumed,
+        )
+
+    notify(progress, snapshot())
+
+    for index in range(state.next_batch, total_batches):
+        start = index * state.batch_size
+        chunk = cleaned[start:start + state.batch_size]
 
         try:
             data = batch_fetcher(chunk, "2mo", "1d")
         except Exception:
             report.failed_batches += 1
-            continue
+        else:
+            # Work on this batch off to the side, then add it all at once, so a
+            # batch is never half-counted if something goes wrong part-way.
+            slippage: dict[str, float] = {}
+            passed: list[ScreenResult] = []
 
-        report.symbols_with_data += len(data)
+            for symbol, candles in data.items():
+                metrics = compute_metrics(symbol, candles, moment)
 
-        for symbol, candles in data.items():
-            metrics = compute_metrics(symbol, candles, moment)
+                if metrics is None:
+                    continue
 
-            if metrics is None:
-                continue
+                slippage[symbol] = metrics.slippage_bps
 
-            report.slippage_by_symbol[symbol] = metrics.slippage_bps
+                if passes_filters(metrics, config):
+                    passed.append(metrics)
 
-            if passes_filters(metrics, config):
-                report.results.append(metrics)
+            report.symbols_with_data += len(data)
+            report.slippage_by_symbol.update(slippage)
+            report.results.extend(passed)
+
+        state.next_batch = index + 1
+        notify(progress, snapshot())
 
     report.results.sort(key=lambda result: result.score, reverse=True)
     return report
@@ -201,37 +274,66 @@ class ScreenerCache:
         self.report: ScreenReport | None = None
         self.last_error: str | None = None
         self._refreshed_at: datetime | None = None
+        self._partial: ScanState | None = None  # a cancelled scan we can continue
+        # Only one scan at a time, even if several dashboard sessions share this
+        # cache: a second caller waits, then reuses the first one's result.
+        self._lock = threading.Lock()
 
-    def get(self, force: bool = False) -> ScreenReport:
-        now = self.clock()
-        stale = (
-            self._refreshed_at is None
-            or (now - self._refreshed_at).total_seconds() >= self.config.refresh_seconds
+    def get(
+        self,
+        force: bool = False,
+        progress: ProgressCallback | None = None,
+    ) -> ScreenReport:
+        with self._lock:
+            now = self.clock()
+            stale = (
+                self._refreshed_at is None
+                or (now - self._refreshed_at).total_seconds() >= self.config.refresh_seconds
+            )
+
+            if force or stale:
+                try:
+                    fresh = self._scan(now, progress)
+
+                    if fresh.symbols_with_data == 0 and self.report is not None:
+                        raise RuntimeError("Screen returned no data; keeping the previous one")
+
+                    self.report = fresh
+                    self.last_error = None
+                except Exception as exc:
+                    # A real failure starts over next time. (A cancellation is not
+                    # an Exception, so it skips this and keeps the partial scan.)
+                    self._partial = None
+                    self.last_error = str(exc) or type(exc).__name__
+
+                    if self.report is None:
+                        raise
+
+                self._refreshed_at = now
+
+            return self.report
+
+    def _scan(self, now: datetime, progress: ProgressCallback | None) -> ScreenReport:
+        cleaned = _clean(self.symbols_provider())
+        state = self._partial
+        reusable = (
+            state is not None
+            and state.matches(cleaned, self.config.batch_size)
+            and (now - state.started).total_seconds() < self.config.refresh_seconds
         )
 
-        if force or stale:
-            try:
-                fresh = screen_symbols(
-                    self.symbols_provider(), self.config, self.batch_fetcher, now
-                )
+        if not reusable:
+            state = ScanState.new(cleaned, self.config.batch_size, now)
 
-                if fresh.symbols_with_data == 0 and self.report is not None:
-                    raise RuntimeError("Screen returned no data; keeping the previous one")
+        self._partial = state
+        report = screen_symbols(
+            cleaned, self.config, self.batch_fetcher, progress=progress, state=state
+        )
+        self._partial = None
+        return report
 
-                self.report = fresh
-                self.last_error = None
-            except Exception as exc:
-                self.last_error = str(exc) or type(exc).__name__
-
-                if self.report is None:
-                    raise
-
-            self._refreshed_at = now
-
-        return self.report
-
-    def candidates(self, top_n: int) -> list[str]:
-        results = self.get().results
+    def candidates(self, top_n: int, progress: ProgressCallback | None = None) -> list[str]:
+        results = self.get(progress=progress).results
         return [r.symbol for r in (results[:top_n] if top_n > 0 else results)]
 
     def slippage_for(self, symbol: str) -> float | None:
